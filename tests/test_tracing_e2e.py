@@ -95,7 +95,7 @@ def _span_id(span: ReadableSpan) -> int:
 
 
 def test_one_trace_links_the_webhook_the_queue_and_every_worker_stage(
-    clean_db, broker: None, spans: InMemorySpanExporter
+    clean_db, broker: None, spans: InMemorySpanExporter, publisher: RabbitMQJobQueue
 ) -> None:
     assert TEST_RABBITMQ_URL is not None
     repository = a_repository()
@@ -113,7 +113,7 @@ def test_one_trace_links_the_webhook_the_queue_and_every_worker_stage(
         engine=clean_db,
         settings=settings,
         vcs=FakeVcs(diff=SAMPLE_DIFF),
-        queue=RabbitMQJobQueue(TEST_RABBITMQ_URL),  # type: ignore[arg-type]
+        queue=publisher,
     )
 
     response = post_webhook(TestClient(app), "opened")

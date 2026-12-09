@@ -57,9 +57,9 @@ def channel() -> Iterator[pika.adapters.blocking_connection.BlockingChannel]:
 
 def test_enqueue_publishes_the_wire_message_with_default_priority(
     channel: pika.adapters.blocking_connection.BlockingChannel,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    assert TEST_RABBITMQ_URL is not None
-    RabbitMQJobQueue(TEST_RABBITMQ_URL).enqueue(JOB)
+    publisher.enqueue(JOB)
 
     method, properties, body = channel.basic_get(QUEUE_NAME, auto_ack=True)
     assert method is not None
@@ -79,9 +79,9 @@ def test_enqueue_publishes_the_wire_message_with_default_priority(
 
 def test_nacked_message_lands_in_the_dead_letter_queue(
     channel: pika.adapters.blocking_connection.BlockingChannel,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    assert TEST_RABBITMQ_URL is not None
-    RabbitMQJobQueue(TEST_RABBITMQ_URL).enqueue(JOB)
+    publisher.enqueue(JOB)
 
     method, _, _ = channel.basic_get(QUEUE_NAME, auto_ack=False)
     assert method is not None
@@ -130,11 +130,12 @@ def test_the_queue_is_redeclared_without_a_consumer_timeout(
 
 def test_the_broker_takes_a_message_from_a_consumer_past_its_timeout(
     channel: pika.adapters.blocking_connection.BlockingChannel,
+    publisher: RabbitMQJobQueue,
 ) -> None:
     """Quorum-очередь применяет `x-consumer-timeout` аргумента потребителя (#223).
 
     Брокер проверяет таймауты раз в несколько секунд, поэтому ждём с запасом."""
-    RabbitMQJobQueue(TEST_RABBITMQ_URL or "").enqueue(JOB)
+    publisher.enqueue(JOB)
     deliveries = channel.consume(
         QUEUE_NAME, inactivity_timeout=1, arguments={"x-consumer-timeout": 1000}
     )

@@ -67,9 +67,10 @@ def settings() -> Settings:
 
 
 def test_worker_acks_after_a_successful_handler(
-    channel: pika.adapters.blocking_connection.BlockingChannel, settings: Settings
+    channel: pika.adapters.blocking_connection.BlockingChannel, settings: Settings,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    RabbitMQJobQueue(TEST_RABBITMQ_URL or "").enqueue(JOB)
+    publisher.enqueue(JOB)
     received: list[bytes] = []
 
     build_worker(settings).run(received.append, limit=1)
@@ -81,9 +82,10 @@ def test_worker_acks_after_a_successful_handler(
 
 
 def test_worker_nacks_to_dlq_when_the_handler_raises(
-    channel: pika.adapters.blocking_connection.BlockingChannel, settings: Settings
+    channel: pika.adapters.blocking_connection.BlockingChannel, settings: Settings,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    RabbitMQJobQueue(TEST_RABBITMQ_URL or "").enqueue(JOB)
+    publisher.enqueue(JOB)
 
     def failing_handler(body: bytes) -> None:
         raise ValueError("boom")
@@ -119,9 +121,10 @@ def _returned_headers(
 
 
 def test_a_stopping_worker_returns_the_message_without_spending_a_delivery(
-    channel: pika.adapters.blocking_connection.BlockingChannel, settings: Settings
+    channel: pika.adapters.blocking_connection.BlockingChannel, settings: Settings,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    RabbitMQJobQueue(TEST_RABBITMQ_URL or "").enqueue(JOB)
+    publisher.enqueue(JOB)
     handled: list[bytes] = []
 
     build_worker(settings).run(handled.append, stop=StopRequest(requested=True))
@@ -134,14 +137,15 @@ def test_a_stopping_worker_returns_the_message_without_spending_a_delivery(
 
 
 def test_a_stop_during_processing_leaves_the_next_message_unspent(
-    channel: pika.adapters.blocking_connection.BlockingChannel, settings: Settings
+    channel: pika.adapters.blocking_connection.BlockingChannel,
+    settings: Settings,
+    publisher: RabbitMQJobQueue,
 ) -> None:
     """Сигнал пришёл, пока сообщение в руках: оно подтверждается, а следующее брокер
     не выдаёт и попытку на нём не тратит. Держится на порядке `cancel` → `ack` при
     prefetch=1 — проверяем на живом брокере, а не на фейке."""
-    queue = RabbitMQJobQueue(TEST_RABBITMQ_URL or "")
-    queue.enqueue(JOB)
-    queue.enqueue(JOB)
+    publisher.enqueue(JOB)
+    publisher.enqueue(JOB)
     stop = StopRequest()
     handled: list[bytes] = []
 
@@ -157,10 +161,11 @@ def test_a_stop_during_processing_leaves_the_next_message_unspent(
 
 
 def test_a_dying_worker_spends_a_delivery(
-    channel: pika.adapters.blocking_connection.BlockingChannel, settings: Settings
+    channel: pika.adapters.blocking_connection.BlockingChannel, settings: Settings,
+    publisher: RabbitMQJobQueue,
 ) -> None:
     """Контроль к тесту выше: без `nack` возврат при закрытии соединения засчитывается."""
-    RabbitMQJobQueue(TEST_RABBITMQ_URL or "").enqueue(JOB)
+    publisher.enqueue(JOB)
 
     def die(body: bytes) -> None:
         raise _ProcessDied

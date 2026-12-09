@@ -87,6 +87,7 @@ def test_two_jobs_at_once_run_in_parallel_on_two_workers(
     queue = RabbitMQJobQueue(TEST_RABBITMQ_URL)  # type: ignore[arg-type]
     queue.enqueue(JOB)
     queue.enqueue(replace(JOB, id=UUID(int=31), review_run_id=UUID(int=32)))
+    queue.close()
 
     barrier = threading.Barrier(2, timeout=BARRIER_TIMEOUT_SECONDS)
     handled: dict[str, bytes] = {}

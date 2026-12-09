@@ -14,6 +14,7 @@ API и воркер получают каждый свой контейнер, �
 тому же `FakeGitHub`, поднятому по HTTP на loopback.
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -21,7 +22,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -132,6 +133,8 @@ class Stack:
     engine: Engine
     github: FakeGitHub
     rabbitmq_url: str
+    # Контейнеры процессов стенда: `close()` закрывает их очереди с фоновым потоком heartbeat.
+    _containers: list[Container] = field(default_factory=list, init=False)
 
     @classmethod
     def build(
@@ -161,9 +164,16 @@ class Stack:
 
     def container(self, llm: LlmGateway | None = None) -> Container:
         """Контейнер одного процесса: свои HTTP-клиент GitHub, соединение с брокером и кэш."""
-        return process_container(
+        container = process_container(
             self.settings, self.engine, self.rabbitmq_url, self.github.client(), llm
         )
+        self._containers.append(container)
+        return container
+
+    def close(self) -> None:
+        """Закрыть контейнеры процессов стенда, как lifespan API на остановке."""
+        while self._containers:
+            asyncio.run(self._containers.pop().aclose())
 
     def api(self) -> FastAPI:
         app = create_app(self.settings)
