@@ -355,7 +355,9 @@ class Container:
         соединение очереди с его фоновым потоком heartbeat.
 
         Очередь закрывается в своём потоке: `close()` ждёт lock постановки до
-        нескольких секунд и не должен останавливать event loop.
+        нескольких секунд и не должен останавливать event loop. Эти до 4 с
+        прибавляются к graceful-таймауту uvicorn — lifespan shutdown идёт после
+        него — и учтены в stop grace контейнера API (20 с, `infra/app.tf`).
         """
         try:
             await self._run_changes.close()

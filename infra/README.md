@@ -1132,7 +1132,7 @@ ssh stand 'docker logs --since 15m dmc268-otelcol 2>&1'     # если в Loki �
 деплой: состояние OpenTofu и тома не меняются, а план деплоя строится минутами.
 
 ```bash
-ssh stand 'docker restart dmc268-api'            # stop_timeout 15 с, потом SIGKILL
+ssh stand 'docker restart dmc268-api'            # stop_timeout 20 с, потом SIGKILL
 ssh stand 'docker restart -t 30 dmc268-worker'   # 30 с, потом SIGKILL; и dmc268-worker-2 …
 ssh stand 'docker restart dmc268-ui'             # кабинет, состояния нет
 ssh stand 'docker inspect -f {{.State.Health.Status}} dmc268-api'   # ждём healthy
