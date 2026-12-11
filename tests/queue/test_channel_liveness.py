@@ -6,6 +6,8 @@
 
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -377,7 +379,11 @@ def test_enqueue_after_close_is_refused_and_opens_nothing(monkeypatch) -> None:
     assert len(connections) == 1
 
 
-def test_close_does_not_wait_past_the_lock_timeout_for_a_stuck_publish(monkeypatch) -> None:
+@contextmanager
+def _stuck_publish(
+    monkeypatch, lock_timeout: float
+) -> Iterator[tuple[RabbitMQJobQueue, list[IdleConnection]]]:
+    """Постановка в фоне зависла на полуоткрытом соединении и держит lock."""
     publishing = threading.Event()
     release = threading.Event()
 
@@ -390,21 +396,40 @@ def test_close_does_not_wait_past_the_lock_timeout_for_a_stuck_publish(monkeypat
         def channel(self) -> FakeChannel:
             return StuckChannel()
 
-    monkeypatch.setattr(rabbitmq, "LOCK_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(rabbitmq, "LOCK_TIMEOUT_SECONDS", lock_timeout)
     queue, connections = _keepalive_queue(monkeypatch, first=StuckConnection)
     stuck = threading.Thread(target=queue.enqueue, args=(JOB,))
     stuck.start()
     try:
         assert publishing.wait(WAIT_SECONDS)
+        yield queue, connections
+    finally:
+        release.set()
+        stuck.join(WAIT_SECONDS)
+
+
+def test_close_does_not_wait_past_the_lock_timeout_for_a_stuck_publish(monkeypatch) -> None:
+    with _stuck_publish(monkeypatch, lock_timeout=0.1) as (queue, connections):
         started = time.monotonic()
         queue.close()
         elapsed = time.monotonic() - started
 
         assert elapsed < 0.5, f"close() ждал {elapsed:.2f} с"
         assert connections[0].close_calls == 0, "соединение постановки закрыто из-под неё"
-    finally:
-        release.set()
-        stuck.join(WAIT_SECONDS)
+
+
+def test_enqueue_after_a_timed_out_close_is_refused_at_once(monkeypatch) -> None:
+    # `close()` не дождался lock — очередь всё равно закрыта: постановка отказывает
+    # сразу `PublisherClosedError`, а не ждёт lock и не выдаёт себя за блокировку брокера.
+    with _stuck_publish(monkeypatch, lock_timeout=0.5) as (queue, _):
+        queue.close()
+
+        started = time.monotonic()
+        with pytest.raises(rabbitmq.PublisherClosedError, match="закрыта"):
+            queue.enqueue(JOB)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 0.25, f"enqueue() ждал lock {elapsed:.2f} с"
 
 
 def test_close_does_not_wait_past_the_deadline_for_a_hanging_connection_close(

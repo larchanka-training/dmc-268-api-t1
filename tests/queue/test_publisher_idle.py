@@ -11,7 +11,7 @@
 import logging
 import time
 from collections.abc import Iterator
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 import pika
@@ -69,17 +69,20 @@ def _publisher_url(url: str, heartbeat: int) -> str:
     """URL издателя: короткий heartbeat и `localhost`, разрешённый сразу в IPv4.
 
     Compose публикует брокер только на `127.0.0.1`, и pika сперва пробует `::1`: каждое
-    подключение оставляет ERROR об отказе IPv6, не связанный с простоем.
+    подключение оставляет ERROR об отказе IPv6, не связанный с простоем. `heartbeat`,
+    уже заданный в URL, заменяется, а не дублируется: повтор параметра pika отвергает
+    `ValueError`. Остальные параметры остаются как есть.
     """
     parts = urlsplit(url)
     host = "127.0.0.1" if parts.hostname == "localhost" else parts.hostname
     netloc = parts.netloc.replace(f"@{parts.hostname}", f"@{host}", 1)
-    query = (
-        f"{parts.query}&heartbeat={heartbeat}"
-        if parts.query
-        else f"heartbeat={heartbeat}"
-    )
-    return urlunsplit(parts._replace(netloc=netloc, query=query))
+    params = [
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if key != "heartbeat"
+    ]
+    params.append(("heartbeat", str(heartbeat)))
+    return urlunsplit(parts._replace(netloc=netloc, query=urlencode(params)))
 
 
 def test_enqueue_after_an_idle_logs_no_pika_error(

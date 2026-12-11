@@ -390,6 +390,10 @@ class RabbitMQJobQueue:
             mandatory=True,
         )
 
+    def _refuse_if_closed(self) -> None:
+        if self._stop.is_set():
+            raise PublisherClosedError("очередь закрыта: процесс останавливается")
+
     def enqueue(self, job: ReviewJob) -> None:
         # В простое соединение держит живым фоновый поток (`_service_connection`).
         # Обрыв, который он не успел заметить (перезапуск брокера, сеть), `is_closed`
@@ -403,14 +407,17 @@ class RabbitMQJobQueue:
         # Lock — с таймаутом: пока одна постановка ждёт заблокированного брокера,
         # остальные не должны копиться за ней и съедать threadpool. Соединение
         # при этом не трогаем — им владеет другой поток.
+        # Закрытость проверяется дважды: до lock — чтобы после `close()`, не
+        # дождавшегося lock, отказать сразу, а не ждать его и не выдавать отказ за
+        # блокировку брокера; под lock — на случай гонки с `close()`.
+        self._refuse_if_closed()
         if not self._lock.acquire(timeout=LOCK_TIMEOUT_SECONDS):
             raise PublisherBlockedError(
                 f"брокер блокирует издателей: соединение занято другой постановкой "
                 f"дольше {LOCK_TIMEOUT_SECONDS} с"
             )
         try:
-            if self._stop.is_set():
-                raise PublisherClosedError("очередь закрыта: процесс останавливается")
+            self._refuse_if_closed()
             self._publish_with_retry(job)
         finally:
             self._lock.release()
