@@ -350,10 +350,10 @@ class RabbitMQJobQueue:
             # ack/nack брокера.
             self._channel.confirm_delivery()
             heartbeat = parameters.heartbeat
-            # Функция согласования heartbeat из URL не приходит; если её задали
-            # в коде — поток тактует с нашим интервалом.
-            if callable(heartbeat):
-                heartbeat = PUBLISHER_HEARTBEAT_SECONDS
+            # Стаб pika типизирует heartbeat как `int | Callable | None`, но
+            # `URLParameters` даёт только число, а `None` заменён выше: assert
+            # лишь сужает тип.
+            assert not callable(heartbeat)
             self._start_keepalive(heartbeat)
         assert self._channel is not None
         return self._channel
