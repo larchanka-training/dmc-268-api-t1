@@ -19,6 +19,7 @@ import contextlib
 import json
 import logging
 import threading
+import time
 import weakref
 from collections.abc import Iterator
 from typing import Any
@@ -226,7 +227,8 @@ class RabbitMQJobQueue:
     после простоя оставляет в логе ERROR pika, хотя повтор его переживает.
     Поток запускается с первым соединением и держит очередь слабой ссылкой:
     брошенная очередь не живёт ради него. `close()` останавливает его явно и
-    закрывает очередь насовсем: `enqueue` после него отказывает.
+    закрывает очередь насовсем, укладываясь в срок даже при зависшем закрытии
+    соединения: `enqueue` после него отказывает.
     """
 
     def __init__(self, url: str) -> None:
@@ -241,13 +243,16 @@ class RabbitMQJobQueue:
         # `heartbeat=0` в URL — heartbeat выключен, брокер простаивающее не рвёт.
         if not heartbeat or (self._keepalive is not None and self._keepalive.is_alive()):
             return
-        self._keepalive = threading.Thread(
+        thread = threading.Thread(
             target=_keep_alive,
             args=(weakref.ref(self), self._stop, heartbeat / 2),
             name="rabbitmq-publisher-keepalive",
             daemon=True,
         )
-        self._keepalive.start()
+        # Сначала запуск, потом присваивание: `close()` видит только запущенный
+        # поток, иначе его `join()` упал бы на не стартовавшем.
+        thread.start()
+        self._keepalive = thread
 
     def _service_connection(self) -> None:
         """Один такт фонового потока: дать pika ответить на heartbeat брокера.
@@ -277,20 +282,40 @@ class RabbitMQJobQueue:
     def close(self) -> None:
         """Закрыть очередь насовсем на остановке процесса: поток, затем соединение.
 
-        Ждёт lock не дольше `LOCK_TIMEOUT_SECONDS`: постановка, зависшая на
-        полуоткрытом соединении, не должна держать остановку процесса дольше
-        graceful-таймаута. Не дождался — соединение не трогает, им владеет
-        постановка; поток всё равно остановлен, и новых постановок не будет.
+        После потока у lock и закрытия соединения один срок на двоих —
+        `LOCK_TIMEOUT_SECONDS`: ни постановка, зависшая на полуоткрытом
+        соединении, ни `close` соединения, ждущий ответа брокера без сети, не
+        должны держать остановку процесса дольше graceful-таймаута. Lock не взят —
+        соединение не трогает, им владеет постановка. Соединение закрывает
+        поток-демон: не уложился в срок — дорабатывает или умирает с процессом
+        (публичного обрыва транспорта у `BlockingConnection` нет). Поток heartbeat
+        в любом случае остановлен, и новых постановок не будет.
         """
         self._stop.set()
-        if self._keepalive is not None:
-            self._keepalive.join(KEEPALIVE_JOIN_TIMEOUT_SECONDS)
+        keepalive = self._keepalive
+        if keepalive is not None:
+            keepalive.join(KEEPALIVE_JOIN_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
         if not self._lock.acquire(timeout=LOCK_TIMEOUT_SECONDS):
             return
         try:
-            self._drop_connection()
+            # Под lock соединение только забираем: после `_stop` его никто не
+            # откроет и не тронет, поэтому закрывать можно вне lock.
+            connection = self._connection
+            self._connection = None
+            self._channel = None
         finally:
             self._lock.release()
+        if connection is None or connection.is_closed:
+            return
+        closer = threading.Thread(
+            target=_close_quietly,
+            args=(connection,),
+            name="rabbitmq-publisher-close",
+            daemon=True,
+        )
+        closer.start()
+        closer.join(max(0.0, deadline - time.monotonic()))
 
     def _channel_ready(self) -> pika.adapters.blocking_connection.BlockingChannel:
         # Канал закрывается брокером независимо от соединения (channel-level
@@ -321,17 +346,20 @@ class RabbitMQJobQueue:
             # сообщение. С `confirm_delivery` `basic_publish` блокируется до
             # ack/nack брокера.
             self._channel.confirm_delivery()
-            self._start_keepalive(parameters.heartbeat)
+            heartbeat = parameters.heartbeat
+            # Функция согласования heartbeat из URL не приходит; если её задали
+            # в коде — поток тактует с нашим интервалом.
+            if callable(heartbeat):
+                heartbeat = PUBLISHER_HEARTBEAT_SECONDS
+            self._start_keepalive(heartbeat)
         assert self._channel is not None
         return self._channel
 
     def _drop_connection(self) -> None:
         # Соединение уже мертво или подозрительно: закрыть без шума и забыть,
-        # `_channel_ready` откроет новое. Закрытое не закрываем: pika пишет ERROR
-        # на `close()` закрытого соединения, даже если исключение заглушено.
-        if self._connection is not None and not self._connection.is_closed:
-            with contextlib.suppress(Exception):  # закрываем заведомо сломанное соединение
-                self._connection.close()
+        # `_channel_ready` откроет новое.
+        if self._connection is not None:
+            _close_quietly(self._connection)
         self._connection = None
         self._channel = None
 
@@ -405,6 +433,15 @@ class RabbitMQJobQueue:
             except (AMQPConnectionError, ChannelWrongStateError):
                 self._drop_connection()
                 self._publish(job, headers)
+
+
+def _close_quietly(connection: pika.BlockingConnection) -> None:
+    # Закрытое не закрываем: pika пишет ERROR на `close()` закрытого соединения,
+    # даже если исключение заглушено.
+    if connection.is_closed:
+        return
+    with contextlib.suppress(Exception):  # закрываем заведомо ненужное соединение
+        connection.close()
 
 
 def _keep_alive(

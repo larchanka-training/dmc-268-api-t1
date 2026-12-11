@@ -113,7 +113,7 @@ def test_one_trace_links_the_webhook_the_queue_and_every_worker_stage(
         engine=clean_db,
         settings=settings,
         vcs=FakeVcs(diff=SAMPLE_DIFF),
-        queue=publisher,
+        queue=publisher,  # type: ignore[arg-type]
     )
 
     response = post_webhook(TestClient(app), "opened")

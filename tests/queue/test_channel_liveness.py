@@ -407,6 +407,33 @@ def test_close_does_not_wait_past_the_lock_timeout_for_a_stuck_publish(monkeypat
         stuck.join(WAIT_SECONDS)
 
 
+def test_close_does_not_wait_past_the_deadline_for_a_hanging_connection_close(
+    monkeypatch,
+) -> None:
+    closing = threading.Event()
+    release = threading.Event()
+
+    class HangingConnection(IdleConnection):
+        def close(self) -> None:
+            # Сеть пропала без FIN/RST: ответа брокера на `connection.close` нет.
+            closing.set()
+            release.wait(WAIT_SECONDS)
+            super().close()
+
+    monkeypatch.setattr(rabbitmq, "LOCK_TIMEOUT_SECONDS", 0.1)
+    queue, _ = _keepalive_queue(monkeypatch, first=HangingConnection)
+    queue.enqueue(JOB)
+    try:
+        started = time.monotonic()
+        queue.close()
+        elapsed = time.monotonic() - started
+
+        assert closing.is_set(), "close() не начал закрывать соединение"
+        assert elapsed < 0.5, f"close() ждал зависшее закрытие {elapsed:.2f} с"
+    finally:
+        release.set()
+
+
 def test_the_publisher_heartbeat_applies_when_the_url_sets_none(monkeypatch) -> None:
     seen: list[Any] = []
 
