@@ -125,7 +125,28 @@ def stack(clean_db):
     try:
         yield built
     finally:
-        built.purge_queues()
+        try:
+            built.close()
+        finally:
+            built.purge_queues()
+
+
+@pytest.fixture
+def publisher():
+    """Издатель `RabbitMQJobQueue` на тестовом брокере.
+
+    Закрывается после теста: иначе его фоновый поток heartbeat и соединение живут, пока
+    сборщик мусора не соберёт очередь.
+    """
+    if not TEST_RABBITMQ_URL:
+        pytest.skip("needs a live RabbitMQ; set TEST_RABBITMQ_URL")
+    from app.infrastructure.queue.rabbitmq import RabbitMQJobQueue
+
+    queue = RabbitMQJobQueue(TEST_RABBITMQ_URL)
+    try:
+        yield queue
+    finally:
+        queue.close()
 
 
 @pytest.fixture

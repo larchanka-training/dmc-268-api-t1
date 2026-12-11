@@ -109,6 +109,7 @@ def test_enqueue_fails_fast_while_the_broker_blocks_publishers(memory_alarm) -> 
     finally:
         # Зависшие потоки отпустит снятие алярма в фикстуре.
         pool.shutdown(wait=False)
+        queue.close()
 
 
 def test_enqueue_recovers_after_the_alarm_clears() -> None:
@@ -138,4 +139,5 @@ def test_enqueue_recovers_after_the_alarm_clears() -> None:
         assert method is not None
     finally:
         pool.shutdown(wait=False)
+        queue.close()
         connection.close()

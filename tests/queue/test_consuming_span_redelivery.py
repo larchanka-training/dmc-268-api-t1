@@ -78,9 +78,9 @@ def _die_without_ack(body: bytes) -> None:
 def test_a_redelivered_message_gets_a_process_span_with_redelivered_true(
     channel: pika.adapters.blocking_connection.BlockingChannel,
     spans: InMemorySpanExporter,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    assert TEST_RABBITMQ_URL is not None
-    RabbitMQJobQueue(TEST_RABBITMQ_URL).enqueue(JOB)
+    publisher.enqueue(JOB)
 
     # Первая попытка: смерть без ack — `except Exception` в цикле её не ловит,
     # соединение закрывается в `finally`, и брокер возвращает сообщение в очередь.

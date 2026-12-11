@@ -1,11 +1,13 @@
 """Composition root связывает каждый порт ровно один раз — и только он."""
 
+import asyncio
 import base64
 import inspect
 import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID
 
 import httpx
 import pytest
@@ -14,6 +16,7 @@ from pydantic import SecretStr
 from app.api.dependencies import get_unit_of_work
 from app.application import ports
 from app.config import Settings
+from app.domain.entities import ReviewJob
 from app.infrastructure.container import (
     CABINET_VCS_LIMITS,
     WORKER_VCS_LIMITS,
@@ -21,14 +24,29 @@ from app.infrastructure.container import (
     build_container,
     llm_http_timeout,
 )
+from app.infrastructure.db.run_changes import PostgresRunChanges
 from app.infrastructure.llm.fallback import FallbackLlmGateway
 from app.infrastructure.llm.openai_compatible import OpenAiCompatibleGateway
 from app.infrastructure.llm.stub import StubLlmGateway
+from app.infrastructure.queue.rabbitmq import PublisherClosedError
 
 SETTINGS = Settings(
     database_url="postgresql+psycopg://test:test@localhost/test",
     rabbitmq_url="amqp://guest:guest@localhost//",
     github_webhook_secret="test-secret",
+)
+
+_JOB = ReviewJob(
+    id=UUID(int=1),
+    review_run_id=UUID(int=2),
+    event_type="pull_request",
+    action="opened",
+    installation_id=1,
+    repository_provider_id="1",
+    repository_full_name="o/r",
+    pull_request_number=1,
+    head_sha="a",
+    base_sha="b",
 )
 
 
@@ -229,6 +247,30 @@ def test_the_container_hands_out_a_job_queue() -> None:
     """Очередь выдаётся лениво: конструирование не открывает соединение с брокером."""
     queue = build_container(SETTINGS).job_queue()
     assert callable(queue.enqueue)
+
+
+def test_closing_the_container_closes_the_job_queue() -> None:
+    """Lifespan API на остановке закрывает очередь: постановка после этого отказывает."""
+    container = build_container(SETTINGS)
+
+    asyncio.run(container.aclose())
+
+    with pytest.raises(PublisherClosedError):
+        container.job_queue().enqueue(_JOB)
+
+
+def test_the_job_queue_is_closed_even_when_the_run_listener_fails_to_close(monkeypatch) -> None:
+    async def broken_close(self) -> None:
+        raise RuntimeError("слушатель не закрылся")
+
+    monkeypatch.setattr(PostgresRunChanges, "close", broken_close)
+    container = build_container(SETTINGS)
+
+    with pytest.raises(RuntimeError, match="слушатель"):
+        asyncio.run(container.aclose())
+
+    with pytest.raises(PublisherClosedError):
+        container.job_queue().enqueue(_JOB)
 
 
 def test_the_container_hands_out_a_run_outcome_recorder() -> None:

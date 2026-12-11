@@ -93,8 +93,9 @@ def _await_count(
 
 def test_a_handler_longer_than_two_heartbeats_keeps_the_connection_and_acks(
     channel: pika.adapters.blocking_connection.BlockingChannel,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    RabbitMQJobQueue(TEST_RABBITMQ_URL).enqueue(JOB)  # type: ignore[arg-type]
+    publisher.enqueue(JOB)
     handled: list[bytes] = []
 
     def slow(body: bytes) -> None:
@@ -111,10 +112,11 @@ def test_a_handler_longer_than_two_heartbeats_keeps_the_connection_and_acks(
 
 def test_a_short_handler_is_acked_without_waiting_for_the_loop_tick(
     channel: pika.adapters.blocking_connection.BlockingChannel,
+    publisher: RabbitMQJobQueue,
 ) -> None:
     """#401: конец обработчика будит `process_data_events` настоящего pika
     (`add_callback_threadsafe`), и ack уходит сразу, а не на следующем такте в 1 с."""
-    RabbitMQJobQueue(TEST_RABBITMQ_URL).enqueue(JOB)  # type: ignore[arg-type]
+    publisher.enqueue(JOB)
     finished: list[float] = []
 
     def short(body: bytes) -> None:
@@ -131,8 +133,9 @@ def test_a_short_handler_is_acked_without_waiting_for_the_loop_tick(
 
 def test_a_run_not_started_is_redelivered_and_then_acked(
     channel: pika.adapters.blocking_connection.BlockingChannel,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    RabbitMQJobQueue(TEST_RABBITMQ_URL).enqueue(JOB)  # type: ignore[arg-type]
+    publisher.enqueue(JOB)
 
     def not_started(body: bytes) -> None:
         raise ReviewNotStarted("база недоступна")
@@ -154,8 +157,9 @@ def test_a_run_not_started_is_redelivered_and_then_acked(
 
 def test_a_sweep_longer_than_two_heartbeats_keeps_the_connection_and_acks(
     channel: pika.adapters.blocking_connection.BlockingChannel,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    RabbitMQJobQueue(TEST_RABBITMQ_URL).enqueue(JOB)  # type: ignore[arg-type]
+    publisher.enqueue(JOB)
     handled: list[bytes] = []
 
     def slow_sweep() -> None:
@@ -172,8 +176,9 @@ def test_a_sweep_longer_than_two_heartbeats_keeps_the_connection_and_acks(
 
 def test_a_retry_pause_longer_than_two_heartbeats_keeps_the_connection(
     channel: pika.adapters.blocking_connection.BlockingChannel,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    RabbitMQJobQueue(TEST_RABBITMQ_URL).enqueue(JOB)  # type: ignore[arg-type]
+    publisher.enqueue(JOB)
 
     def not_started(body: bytes) -> None:
         raise ReviewNotStarted("база недоступна")
@@ -189,8 +194,9 @@ def test_a_retry_pause_longer_than_two_heartbeats_keeps_the_connection(
 
 def test_a_run_never_started_ends_in_the_dlq_after_the_delivery_limit(
     channel: pika.adapters.blocking_connection.BlockingChannel,
+    publisher: RabbitMQJobQueue,
 ) -> None:
-    RabbitMQJobQueue(TEST_RABBITMQ_URL).enqueue(JOB)  # type: ignore[arg-type]
+    publisher.enqueue(JOB)
     attempts: list[bytes] = []
 
     def not_started(body: bytes) -> None:

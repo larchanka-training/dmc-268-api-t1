@@ -17,7 +17,10 @@ pika не берём: для генератора `channel.consume()` оно з�
 
 import contextlib
 import json
+import logging
 import threading
+import time
+import weakref
 from collections.abc import Iterator
 from typing import Any
 from uuid import UUID
@@ -29,6 +32,7 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 from pika import spec
 from pika.exceptions import (
     AMQPConnectionError,
+    AMQPError,
     ChannelWrongStateError,
     ConnectionBlockedTimeout,
 )
@@ -71,6 +75,16 @@ DEFAULT_PRIORITY = 5
 # доставку не повторяет — её переотправляет задача #149.
 BLOCKED_CONNECTION_TIMEOUT_SECONDS = 3
 LOCK_TIMEOUT_SECONDS = 3
+
+# Heartbeat издателя, если URL не задаёт свой: интервал фиксируем мы, а не
+# согласование с брокером. `BlockingConnection` отвечает на heartbeat, только
+# пока его цикл крутят, поэтому в простое соединение обслуживает фоновый поток —
+# раз в половину интервала (#427).
+PUBLISHER_HEARTBEAT_SECONDS = 60
+# Сколько `close()` ждёт фоновый поток, прежде чем закрыть соединение без него.
+KEEPALIVE_JOIN_TIMEOUT_SECONDS = 1
+
+logger = logging.getLogger(__name__)
 
 # Явный пропагатор, а не глобальный: глобальный пуст, чтобы не доверять
 # `traceparent` HTTP-клиентов (`app/infrastructure/telemetry.py`).
@@ -193,15 +207,28 @@ class PublisherBlockedError(RuntimeError):
     """Брокер блокирует издателей (алярм памяти или диска): задача не поставлена."""
 
 
+class PublisherClosedError(RuntimeError):
+    """Очередь закрыта `close()` на остановке процесса: задача не поставлена."""
+
+
 class RabbitMQJobQueue:
     """Реализация порта `JobQueue`.
 
     Держит одно соединение на весь процесс и переиспользует его между
     вызовами `enqueue`, а не открывает handshake заново на каждый вебхук —
     `enqueue` лежит на синхронном горячем пути HTTP-запроса. Пересоздаёт
-    соединение, только если прежнее закрыто (брокер перезапустился, простой
-    оборвал канал). `BlockingConnection` не потокобезопасен, а FastAPI гоняет
+    соединение, только если прежнее закрыто (брокер перезапустился, оборвался
+    канал). `BlockingConnection` не потокобезопасен, а FastAPI гоняет
     sync-эндпоинты в threadpool, поэтому доступ сериализован локом.
+
+    В простое соединение держит живым фоновый поток: раз в половину интервала
+    heartbeat он крутит цикл соединения (`_service_connection`), и pika отвечает
+    брокеру. Без этого брокер рвёт простаивающее соединение, и первый `enqueue`
+    после простоя оставляет в логе ERROR pika, хотя повтор его переживает.
+    Поток запускается с первым соединением и держит очередь слабой ссылкой:
+    брошенная очередь не живёт ради него. `close()` останавливает его явно и
+    закрывает очередь насовсем, укладываясь в срок даже при зависшем закрытии
+    соединения: `enqueue` после него отказывает.
     """
 
     def __init__(self, url: str) -> None:
@@ -209,6 +236,89 @@ class RabbitMQJobQueue:
         self._lock = threading.Lock()
         self._connection: pika.BlockingConnection | None = None
         self._channel: pika.adapters.blocking_connection.BlockingChannel | None = None
+        self._stop = threading.Event()
+        self._keepalive: threading.Thread | None = None
+
+    def _start_keepalive(self, heartbeat: int) -> None:
+        # `heartbeat=0` в URL — heartbeat выключен, брокер простаивающее не рвёт.
+        if not heartbeat or (self._keepalive is not None and self._keepalive.is_alive()):
+            return
+        thread = threading.Thread(
+            target=_keep_alive,
+            args=(weakref.ref(self), self._stop, heartbeat / 2),
+            name="rabbitmq-publisher-keepalive",
+            daemon=True,
+        )
+        # Сначала запуск, потом присваивание: `close()` видит только запущенный
+        # поток, иначе его `join()` упал бы на не стартовавшем.
+        thread.start()
+        self._keepalive = thread
+
+    def _service_connection(self) -> None:
+        """Один такт фонового потока: дать pika ответить на heartbeat брокера.
+
+        Lock занят — такт пропускается: `enqueue`, который его держит, сам
+        обслуживает соединение. Соединение не открывает. Обрыв, замеченный здесь, —
+        настоящий (брокер перезапустился, сеть), его ERROR pika уместен: соединение
+        забывается, следующий `enqueue` откроет новое.
+        """
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if self._connection is None or self._connection.is_closed:
+                return
+            try:
+                self._connection.process_data_events(0)
+            except AMQPError:
+                # Любой отказ pika в такте — соединению больше не верим.
+                self._drop_connection()
+            except Exception:
+                # Неожиданный отказ — тоже: соединение забыть, отказ залогирует цикл потока.
+                self._drop_connection()
+                raise
+        finally:
+            self._lock.release()
+
+    def close(self) -> None:
+        """Закрыть очередь насовсем на остановке процесса: поток, затем соединение.
+
+        После потока у lock и закрытия соединения один срок на двоих —
+        `LOCK_TIMEOUT_SECONDS`: ни постановка, зависшая на полуоткрытом
+        соединении, ни `close` соединения, ждущий ответа брокера без сети, не
+        должны держать остановку процесса без предела. Худший случай — около 4 с
+        (join потока + этот срок): lifespan shutdown uvicorn идёт после окна
+        graceful-таймаута и им не ограничен, поэтому эти секунды прибавляются к
+        нему и учтены в stop grace контейнера API (20 с, `infra/app.tf`). Lock не взят —
+        соединение не трогает, им владеет постановка. Соединение закрывает
+        поток-демон: не уложился в срок — дорабатывает или умирает с процессом
+        (публичного обрыва транспорта у `BlockingConnection` нет). Поток heartbeat
+        в любом случае остановлен, и новых постановок не будет.
+        """
+        self._stop.set()
+        keepalive = self._keepalive
+        if keepalive is not None:
+            keepalive.join(KEEPALIVE_JOIN_TIMEOUT_SECONDS)
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+        if not self._lock.acquire(timeout=LOCK_TIMEOUT_SECONDS):
+            return
+        try:
+            # Под lock соединение только забираем: после `_stop` его никто не
+            # откроет и не тронет, поэтому закрывать можно вне lock.
+            connection = self._connection
+            self._connection = None
+            self._channel = None
+        finally:
+            self._lock.release()
+        if connection is None or connection.is_closed:
+            return
+        closer = threading.Thread(
+            target=_close_quietly,
+            args=(connection,),
+            name="rabbitmq-publisher-close",
+            daemon=True,
+        )
+        closer.start()
+        closer.join(max(0.0, deadline - time.monotonic()))
 
     def _channel_ready(self) -> pika.adapters.blocking_connection.BlockingChannel:
         # Канал закрывается брокером независимо от соединения (channel-level
@@ -225,6 +335,8 @@ class RabbitMQJobQueue:
             # Заблокированное брокером дольше таймаута соединение pika рвёт и
             # поднимает `ConnectionBlockedTimeout`; без таймаута ждёт вечно.
             parameters.blocked_connection_timeout = BLOCKED_CONNECTION_TIMEOUT_SECONDS
+            if parameters.heartbeat is None:
+                parameters.heartbeat = PUBLISHER_HEARTBEAT_SECONDS
             self._connection = pika.BlockingConnection(parameters)
             self._channel = self._connection.channel()
             declare_topology(self._channel)
@@ -237,6 +349,12 @@ class RabbitMQJobQueue:
             # сообщение. С `confirm_delivery` `basic_publish` блокируется до
             # ack/nack брокера.
             self._channel.confirm_delivery()
+            heartbeat = parameters.heartbeat
+            # Стаб pika типизирует heartbeat как `int | Callable | None`, но
+            # `URLParameters` даёт только число, а `None` заменён выше: assert
+            # лишь сужает тип.
+            assert not callable(heartbeat)
+            self._start_keepalive(heartbeat)
         assert self._channel is not None
         return self._channel
 
@@ -244,8 +362,7 @@ class RabbitMQJobQueue:
         # Соединение уже мертво или подозрительно: закрыть без шума и забыть,
         # `_channel_ready` откроет новое.
         if self._connection is not None:
-            with contextlib.suppress(Exception):  # закрываем заведомо сломанное соединение
-                self._connection.close()
+            _close_quietly(self._connection)
         self._connection = None
         self._channel = None
 
@@ -276,25 +393,34 @@ class RabbitMQJobQueue:
             mandatory=True,
         )
 
+    def _refuse_if_closed(self) -> None:
+        if self._stop.is_set():
+            raise PublisherClosedError("очередь закрыта: процесс останавливается")
+
     def enqueue(self, job: ReviewJob) -> None:
-        # `BlockingConnection` шлёт heartbeat, только пока по нему что-то идёт:
-        # после простоя без вебхуков брокер закрывает соединение, а `is_closed`
-        # узнаёт об этом лишь при следующей записи. GitHub доставку не
-        # повторяет, поэтому обрыв соединения переживаем здесь: переподключаемся
-        # и публикуем ещё раз, один раз. `UnroutableError`/`NackError` — ответ
-        # брокера, а не обрыв, и сюда не попадают.
+        # В простое соединение держит живым фоновый поток (`_service_connection`).
+        # Обрыв, который он не успел заметить (перезапуск брокера, сеть), `is_closed`
+        # узнаёт лишь при следующей записи. GitHub доставку не повторяет, поэтому
+        # обрыв соединения переживаем здесь: переподключаемся и публикуем ещё раз,
+        # один раз. `UnroutableError`/`NackError` — ответ брокера, а не обрыв,
+        # и сюда не попадают.
         # Спан — одна публикация с точки зрения вызывающего, вместе с повтором:
         # обрыв, который пережил повтор, не ошибка, и ERROR спан получает, только
         # если упала и вторая попытка.
         # Lock — с таймаутом: пока одна постановка ждёт заблокированного брокера,
         # остальные не должны копиться за ней и съедать threadpool. Соединение
         # при этом не трогаем — им владеет другой поток.
+        # Закрытость проверяется дважды: до lock — чтобы после `close()`, не
+        # дождавшегося lock, отказать сразу, а не ждать его и не выдавать отказ за
+        # блокировку брокера; под lock — на случай гонки с `close()`.
+        self._refuse_if_closed()
         if not self._lock.acquire(timeout=LOCK_TIMEOUT_SECONDS):
             raise PublisherBlockedError(
                 f"брокер блокирует издателей: соединение занято другой постановкой "
                 f"дольше {LOCK_TIMEOUT_SECONDS} с"
             )
         try:
+            self._refuse_if_closed()
             self._publish_with_retry(job)
         finally:
             self._lock.release()
@@ -317,3 +443,33 @@ class RabbitMQJobQueue:
             except (AMQPConnectionError, ChannelWrongStateError):
                 self._drop_connection()
                 self._publish(job, headers)
+
+
+def _close_quietly(connection: pika.BlockingConnection) -> None:
+    # Закрытое не закрываем: pika пишет ERROR на `close()` закрытого соединения,
+    # даже если исключение заглушено.
+    if connection.is_closed:
+        return
+    with contextlib.suppress(Exception):  # закрываем заведомо ненужное соединение
+        connection.close()
+
+
+def _keep_alive(
+    queue_ref: weakref.ReferenceType[RabbitMQJobQueue], stop: threading.Event, interval: float
+) -> None:
+    """Цикл фонового потока издателя: такт раз в `interval`, пока не попросили остановиться.
+
+    Очередь — слабой ссылкой: поток не держит брошенную очередь, а выходит, когда её
+    собрал сборщик мусора.
+    """
+    while not stop.wait(interval):
+        queue = queue_ref()
+        if queue is None:
+            return
+        try:
+            queue._service_connection()
+        except Exception:
+            # Неожиданный отказ такта не должен гасить поток: без него соединение
+            # в простое снова рвётся брокером. Отказы pika такт разбирает сам.
+            logger.warning("такт heartbeat издателя упал", exc_info=True)
+        del queue

@@ -6,6 +6,7 @@
 дефолтом ломает порядок аргументов dataclass при следующем расширении.
 """
 
+import asyncio
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -154,8 +155,9 @@ class Container:
     # Один экземпляр на процесс, а не фабрика: `RabbitMQJobQueue` сам держит
     # переиспользуемое AMQP-соединение, и это работает, только если каждый
     # запрос получает один и тот же объект, а не новый на каждый вызов
-    # `job_queue()`.
-    _job_queue: JobQueue
+    # `job_queue()`. Тип — адаптер, а не порт: `aclose` останавливает его
+    # фоновый поток heartbeat и закрывает соединение.
+    _job_queue: RabbitMQJobQueue
     # Заглушка ленивого адаптера до первого обращения. Кэш installation
     # tokens обязан пережить один вызов builder'а, иначе теряется смысл
     # кэша (design D7): поэтому шлюз создаётся один раз и запоминается
@@ -349,8 +351,18 @@ class Container:
         return OtelRunOutcomeRecorder()
 
     async def aclose(self) -> None:
-        """Закрыть то, что живёт в event loop процесса: слушатель изменений прогонов."""
-        await self._run_changes.close()
+        """Закрыть то, что живёт до конца процесса: слушатель изменений прогонов,
+        соединение очереди с его фоновым потоком heartbeat.
+
+        Очередь закрывается в своём потоке: `close()` ждёт lock постановки до
+        нескольких секунд и не должен останавливать event loop. Эти до 4 с
+        прибавляются к graceful-таймауту uvicorn — lifespan shutdown идёт после
+        него — и учтены в stop grace контейнера API (20 с, `infra/app.tf`).
+        """
+        try:
+            await self._run_changes.close()
+        finally:
+            await asyncio.to_thread(self._job_queue.close)
 
     def definition_extractor(self) -> DefinitionExtractor:
         extractor = self._definition_extractor
