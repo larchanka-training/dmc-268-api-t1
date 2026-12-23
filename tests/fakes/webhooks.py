@@ -121,6 +121,8 @@ class FakeVcs:
     commits_error: VcsError | None = None
     # Сбой только метаданных PR - дифф при этом достаётся.
     metadata_error: VcsError | None = None
+    # То же для одного PR, по номеру: остальные отвечают.
+    metadata_errors: dict[int, VcsError] = field(default_factory=dict)
     # Сбой только check run merge gate; выставленные check run - (head_sha, check).
     check_error: VcsError | None = None
     checks: list[tuple[str, MergeGateCheck]] = field(default_factory=list)
@@ -144,7 +146,7 @@ class FakeVcs:
         self, repo_full_name: str, pr_number: int, installation_id: int
     ) -> PRMetadata:
         self.calls.append(("metadata", repo_full_name, pr_number, installation_id))
-        error = self.metadata_error or self.error
+        error = self.metadata_errors.get(pr_number) or self.metadata_error or self.error
         if error is not None:
             raise error
         return self.meta

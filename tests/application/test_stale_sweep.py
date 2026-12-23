@@ -1,5 +1,7 @@
 """Выметание зависших прогонов — фейковый `UnitOfWork`, без БД."""
 
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -10,13 +12,18 @@ import pytest
 from app.application.merge_gate_publish import (
     AUTO_REVIEW_OFF_CHECK,
     build_failed_review_check,
+    build_in_progress_check,
 )
+from app.application.ports.unit_of_work import ActiveRunConflict, RunStateConflict
 from app.application.ports.vcs_review import MergeGateCheck
 from app.application.stale_sweep import sweep_stale_runs
 from app.domain.entities import (
     BalanceCredit,
     MergeRequest,
+    PRMetadata,
+    Repository,
     RepositorySettings,
+    ReviewJob,
     ReviewRun,
 )
 from app.domain.enums import (
@@ -29,13 +36,13 @@ from app.domain.enums import (
 )
 from app.domain.llm_usage import NO_USAGE, LlmUsage
 from app.domain.run_steps import finish_step, start_step
-from app.domain.vcs_errors import VcsError, VcsTransientError
+from app.domain.vcs_errors import VcsError, VcsNotFoundError, VcsTransientError
 
 from ..fakes.installation_catalog import FakeInstallationCatalog
 from ..fakes.run_outcome import RecordingRunOutcome
 from ..fakes.unit_of_work import FakeUnitOfWork
 from ..fakes.vcs_gateway import RecordingVcsGateway
-from ..fakes.webhooks import a_repository
+from ..fakes.webhooks import FakeQueue, FakeVcs, a_repository, pr_metadata
 
 NOW = datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
 LIMIT = timedelta(minutes=30)
@@ -435,3 +442,350 @@ def test_github_down_stops_gate_lookups_for_the_rest_of_the_pass(
     assert _sweep(uow, vcs, installations) == 2
 
     assert installations.calls == ["repository_installation_id"]
+
+
+# Перезапуск выметенного прогона (#224): два PR с одним head, чтобы одни метаданные подходили обоим.
+FIRST, SECOND = UUID(int=1), UUID(int=2)
+FAILED_CHECK, IN_PROGRESS_CHECK = build_failed_review_check(), build_in_progress_check()
+
+
+@dataclass
+class _RacingVcs(FakeVcs):
+    """Что случилось, пока GitHub отдавал метаданные PR: вызывается один раз."""
+
+    during_metadata: Callable[[], None] | None = None
+
+    def fetch_pr_metadata(self, repo_full_name: str, pr_number: int, installation_id: int) -> PRMetadata:
+        if self.during_metadata is not None:
+            hook, self.during_metadata = self.during_metadata, None
+            hook()
+        return super().fetch_pr_metadata(repo_full_name, pr_number, installation_id)
+
+
+class _BrokenQueue(FakeQueue):
+    def enqueue(self, job: ReviewJob) -> None:
+        super().enqueue(job)
+        raise RuntimeError("брокер недоступен")
+
+
+class _Restart:
+    """Проход очистки с очередью: прогоны `FIRST` на PR 7 и, если нужен, `SECOND` на PR 8."""
+
+    def __init__(
+        self,
+        *,
+        runs: int = 1,
+        trigger: TriggerSource = TriggerSource.WEBHOOK,
+        repository: Repository | None = None,
+        vcs: FakeVcs | None = None,
+        queue: FakeQueue | None = None,
+    ) -> None:
+        self.uow = FakeUnitOfWork()
+        self.vcs = vcs or FakeVcs()
+        self.vcs.meta = replace(pr_metadata(target_branch="develop"), head_sha="sha1")
+        self.queue = queue or FakeQueue()
+        self.outcome = RecordingRunOutcome()
+        self.repository = replace(repository or a_repository(), id=REPO_ID)
+        self.installations = FakeInstallationCatalog(installation_ids={self.repository.full_name: 77})
+        self.uow.repositories.add(self.repository)
+        for run_id, mr_id, number in ((FIRST, UUID(int=99), 7), (SECOND, UUID(int=98), 8))[:runs]:
+            self.uow.merge_requests.add(
+                MergeRequest(
+                    id=mr_id,
+                    repository_id=REPO_ID,
+                    number=number,
+                    title="t",
+                    description="",
+                    author="a",
+                    source_branch="feat",
+                    target_branch="develop",
+                    head_sha="sha1",
+                    state=MergeRequestState.OPEN,
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+            self.add(ReviewRunStatus.ANALYSING, timedelta(hours=1), id=run_id, merge_request_id=mr_id, trigger=trigger)
+
+    def add(self, status: ReviewRunStatus, idle: timedelta, **fields: object) -> ReviewRun:
+        run = replace(_run(1, status, idle), **fields)  # type: ignore[arg-type]
+        self.uow.review_runs.add(run)
+        return run
+
+    def sweep(self) -> int:
+        ids = iter(UUID(int=n) for n in range(1000, 2000))
+        return sweep_stale_runs(
+            self.uow,
+            now=NOW,
+            limit=LIMIT,
+            queued_limit=QUEUED_LIMIT,
+            run_outcome=self.outcome,
+            vcs=self.vcs,
+            installations=self.installations,
+            queue=self.queue,
+            new_id=lambda: next(ids),
+        )
+
+    def status(self, run_id: UUID) -> ReviewRunStatus:
+        run = self.uow.review_runs.get(run_id)
+        assert run is not None
+        return run.status
+
+    def restarts(self) -> list[ReviewRun]:
+        """Прогоны, созданные проходом: их идентификаторы выдал `new_id`."""
+        return [run for run in self.uow.review_runs.runs if run.id.int >= 1000]
+
+    @property
+    def conclusions(self) -> list[MergeGateCheck]:
+        return [check for _, check in self.vcs.checks]
+
+    @property
+    def metadata_calls(self) -> list[int]:
+        return [call[2] for call in self.vcs.calls if call[0] == "metadata"]
+
+
+def test_a_swept_run_is_restarted_on_the_same_head() -> None:
+    case = _Restart()
+
+    assert case.sweep() == 1
+
+    assert case.status(FIRST) is ReviewRunStatus.FAILED
+    (restarted,) = case.restarts()
+    assert (restarted.status, restarted.trigger) == (ReviewRunStatus.QUEUED, TriggerSource.WEBHOOK)
+    assert (restarted.merge_request_id, restarted.head_sha) == (UUID(int=99), "sha1")
+    assert restarted.created_at == NOW
+    (job,) = case.queue.jobs
+    assert job == ReviewJob(
+        id=job.id,
+        review_run_id=restarted.id,
+        event_type="pull_request",
+        action="restart",
+        installation_id=77,
+        repository_provider_id=case.repository.provider_id,
+        repository_full_name=case.repository.full_name,
+        pull_request_number=7,
+        head_sha="sha1",
+        base_sha=case.vcs.meta.base_sha,
+    )
+    # Сначала `failure` выметенного, потом метаданные и `in_progress` перезапуска.
+    assert [call[0] for call in case.vcs.calls] == ["check", "metadata", "check"]
+    assert case.conclusions == [FAILED_CHECK, IN_PROGRESS_CHECK]
+    assert case.installations.calls == ["repository_installation_id"]
+    assert case.outcome.statuses == ["failed"]
+
+
+def test_a_swept_manual_run_ignores_pause_and_branch_filter() -> None:
+    paused = replace(a_repository(), auto_review_enabled=False, branch_filter=("release/*",))
+    case = _Restart(trigger=TriggerSource.MANUAL, repository=paused)
+
+    assert case.sweep() == 1
+
+    (restarted,) = case.restarts()
+    assert restarted.trigger is TriggerSource.MANUAL
+    assert [job.action for job in case.queue.jobs] == ["restart"]
+
+
+def test_a_run_swept_from_the_queue_is_restarted() -> None:
+    case = _Restart()
+    # `_run(1)` — тот же id, что у `FIRST`: прогон ждёт в очереди вместо анализа.
+    case.add(ReviewRunStatus.QUEUED, timedelta(hours=7))
+
+    assert case.sweep() == 1
+
+    assert len(case.queue.jobs) == 1
+
+
+def _with_repository(**fields: object) -> _Restart:
+    return _Restart(repository=replace(a_repository(), **fields))  # type: ignore[arg-type]
+
+
+def _with_metadata(**fields: object) -> _Restart:
+    case = _Restart()
+    case.vcs.meta = replace(case.vcs.meta, **fields)  # type: ignore[arg-type]
+    return case
+
+
+def _with_another_run(status: ReviewRunStatus, idle: timedelta) -> _Restart:
+    case = _Restart()
+    case.add(status, idle, id=SECOND)
+    return case
+
+
+def _not_installed() -> _Restart:
+    case = _Restart()
+    case.installations = FakeInstallationCatalog(not_installed={case.repository.full_name})
+    return case
+
+
+@pytest.mark.parametrize(
+    ("build", "asks_github"),
+    [
+        pytest.param(lambda: _with_repository(connected_at=None), False, id="disconnected"),
+        pytest.param(lambda: _with_repository(provider_id="demo-1"), False, id="demo"),
+        pytest.param(_not_installed, False, id="not-installed"),
+        pytest.param(lambda: _with_repository(auto_review_enabled=False), False, id="auto-review-off"),
+        pytest.param(lambda: _with_repository(branch_filter=("main",)), True, id="branch-filtered"),
+        pytest.param(
+            lambda: _with_another_run(ReviewRunStatus.QUEUED, timedelta(minutes=1)), False, id="superseded"
+        ),
+        pytest.param(
+            lambda: _with_another_run(ReviewRunStatus.FAILED, timedelta(hours=2)), False, id="failed-before"
+        ),
+        pytest.param(lambda: _with_metadata(state=MergeRequestState.CLOSED), True, id="closed"),
+        pytest.param(lambda: _with_metadata(state=MergeRequestState.MERGED), True, id="merged"),
+        pytest.param(lambda: _with_metadata(head_sha="sha2"), True, id="head-moved"),
+        pytest.param(
+            lambda: _with_metadata(from_fork=True, author_association="NONE"), True, id="untrusted"
+        ),
+    ],
+)
+def test_a_swept_run_is_not_restarted_when_the_review_is_not_needed(
+    build: Callable[[], _Restart], asks_github: bool
+) -> None:
+    """Условия из базы проверяются до запроса метаданных у GitHub."""
+    case = build()
+
+    assert case.sweep() == 1
+
+    assert case.status(FIRST) is ReviewRunStatus.FAILED
+    assert case.restarts() == []
+    assert case.queue.jobs == []
+    assert case.metadata_calls == ([7] if asks_github else [])
+
+
+def test_a_run_another_sweep_has_failed_is_not_restarted(monkeypatch: pytest.MonkeyPatch) -> None:
+    case = _Restart()
+
+    def lost(run: ReviewRun, previous: ReviewRun | None = None) -> None:
+        raise RunStateConflict("прогон закрыла другая очистка")
+
+    monkeypatch.setattr(case.uow.review_runs, "update", lost)
+
+    assert case.sweep() == 0
+
+    assert case.vcs.calls == []
+    assert case.queue.jobs == []
+
+
+def _logged_runs(caplog: pytest.LogCaptureFixture) -> list[str | None]:
+    return [
+        getattr(record, "review_run_id", None)
+        for record in caplog.records
+        if record.name == "app.application.use_cases.restart_swept_run" and record.levelno >= logging.WARNING
+    ]
+
+
+def test_github_down_on_metadata_stops_github_for_the_rest_of_the_pass(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = _Restart(runs=2, vcs=FakeVcs(metadata_errors={7: VcsTransientError("лимит GitHub")}))
+
+    assert case.sweep() == 2
+
+    assert [case.status(FIRST), case.status(SECOND)] == [ReviewRunStatus.FAILED] * 2
+    assert case.restarts() == []
+    assert case.conclusions == [FAILED_CHECK]
+    assert case.installations.calls == ["repository_installation_id"]
+    assert _logged_runs(caplog) == [str(FIRST)]
+
+
+def test_github_down_on_the_gate_leaves_the_pass_without_restarts() -> None:
+    case = _Restart(runs=2, vcs=FakeVcs(check_error=VcsTransientError("вторичный лимит")))
+
+    assert case.sweep() == 2
+
+    assert case.restarts() == []
+    assert case.metadata_calls == []
+    assert case.installations.calls == ["repository_installation_id"]
+
+
+def test_a_refused_head_lock_stops_github_for_the_rest_of_the_pass(caplog: pytest.LogCaptureFixture) -> None:
+    """`failure` очистки GitHub принял, а `in_progress` перезапуска — нет."""
+    case = _Restart(runs=2)
+
+    def refuse_checks() -> None:
+        case.vcs.check_error = VcsError("422")
+
+    case.vcs.during_first_check = refuse_checks
+
+    assert case.sweep() == 2
+
+    (restarted,) = case.restarts()
+    assert restarted.status is ReviewRunStatus.FAILED
+    assert case.queue.jobs == []
+    assert case.metadata_calls == [7]
+    assert case.installations.calls == ["repository_installation_id"]
+    assert case.outcome.statuses == ["failed"] * 3
+    assert _logged_runs(caplog) == [str(FIRST)]
+
+
+def test_a_refused_gate_does_not_cancel_the_restart() -> None:
+    """Gate — best-effort: отказ GitHub, который не временный, перезапуск не отменяет."""
+    case = _Restart(trigger=TriggerSource.MANUAL, vcs=FakeVcs(check_error=VcsError("422")))
+
+    assert case.sweep() == 1
+
+    assert len(case.restarts()) == 1
+    assert len(case.queue.jobs) == 1
+
+
+def test_a_broken_queue_stops_restarts_but_not_gates(caplog: pytest.LogCaptureFixture) -> None:
+    case = _Restart(runs=2, queue=_BrokenQueue())
+
+    assert case.sweep() == 2
+
+    (restarted,) = case.restarts()
+    assert restarted.status is ReviewRunStatus.FAILED
+    assert restarted.failure_reason is not None and "брокер недоступен" in restarted.failure_reason
+    assert len(case.queue.jobs) == 1
+    assert case.metadata_calls == [7]
+    # Первый прогон: gate, блокировка перезапуска и `failure` после сбоя очереди; второй — только gate.
+    assert case.conclusions == [FAILED_CHECK, IN_PROGRESS_CHECK, FAILED_CHECK, FAILED_CHECK]
+    assert _logged_runs(caplog) == [str(FIRST)]
+
+
+@pytest.mark.parametrize("race", ["duplicate", "conflict"])
+def test_a_run_started_by_someone_else_is_a_no_op(
+    race: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Пока GitHub отдавал метаданные, вебхук или ручной запуск создал свой прогон."""
+    vcs = _RacingVcs()
+    case = _Restart(runs=2, vcs=vcs)
+    winner_id = UUID(int=3)
+
+    def someone_starts() -> None:
+        case.add(ReviewRunStatus.QUEUED, timedelta(0), id=winner_id, trigger=TriggerSource.MANUAL)
+        if race == "conflict":
+            # Победителя видно только после отказа индекса: чтение дубля его не застало.
+            original = case.uow.review_runs.find_latest
+
+            def before_the_winner(merge_request_id: UUID, head_sha: str) -> ReviewRun | None:
+                found = original(merge_request_id, head_sha)
+                hidden = found is not None and found.id == winner_id
+                return case.uow.review_runs.get(FIRST) if hidden else found
+
+            monkeypatch.setattr(case.uow.review_runs, "find_latest", before_the_winner)
+            case.uow.commit_errors.append(ActiveRunConflict("проигравший гонку"))
+
+    vcs.during_metadata = someone_starts
+
+    assert case.sweep() == 2
+
+    assert case.status(winner_id) is ReviewRunStatus.QUEUED
+    assert [run.merge_request_id for run in case.restarts()] == [UUID(int=98)]
+    assert [job.pull_request_number for job in case.queue.jobs] == [8]
+    assert _logged_runs(caplog) == []
+
+
+@pytest.mark.parametrize("error", [VcsNotFoundError("PR не найден"), RuntimeError("ошибка в коде")])
+def test_any_other_failure_is_logged_and_the_next_run_is_restarted(
+    error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = _Restart(runs=2, vcs=FakeVcs(metadata_errors={7: error}))  # type: ignore[dict-item]
+
+    assert case.sweep() == 2
+
+    assert case.status(FIRST) is ReviewRunStatus.FAILED
+    assert [run.merge_request_id for run in case.restarts()] == [UUID(int=98)]
+    assert [job.pull_request_number for job in case.queue.jobs] == [8]
+    assert _logged_runs(caplog) == [str(FIRST)]

@@ -8,9 +8,11 @@
 По спеке `job-queue` («Прогон захватывает один воркер») повторная доставка чужой
 прогон не трогает и подтверждается: живой он или брошенный, отсюда не отличить.
 Брошенный переводит в `failed` очистка: шаг прошлой попытки - `REVIEW_RUN_STALE`.
-Ревью в PR после этого даёт новый прогон: `failed` повтор вебхука не блокирует
-(`webhook-intake`). Сценарии проверяют всю цепочку: смерть → повторная доставка →
-очистка → новый прогон, и что в PR одно ревью на прогон без дублей замечаний.
+Ревью в PR после этого даёт новый прогон. Обычно его запускает сама очистка (#224), один раз
+на head-коммит: воркер, взявшийся за очередь, выметает брошенный прогон и доводит перезапуск
+без нового вебхука. Второй прогон, умерший на том же head, ждёт push или ручного запуска:
+`failed` повтор вебхука не блокирует (`webhook-intake`). Сценарии проверяют обе цепочки и что в
+PR одно ревью на прогон без дублей замечаний.
 """
 
 from datetime import UTC, datetime, timedelta
@@ -18,7 +20,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
+from app.application.merge_gate_publish import build_failed_review_check
 from app.application.stale_sweep import sweep_stale_runs
+from app.domain.entities import ReviewRun
 from app.domain.enums import ReviewRunStage, ReviewRunStatus, ReviewRunStepStatus
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.queue.rabbitmq import DLQ_NAME, QUEUE_NAME
@@ -165,3 +169,83 @@ def test_worker_dies_while_setting_the_merge_gate(stack: Stack) -> None:
         (HEAD, None),
         (HEAD, "failure"),
     ]
+
+
+# Перезапуск очисткой (#224): нового вебхука нет, прогон запускает сам воркер.
+REVIEW_FAILED = build_failed_review_check().title
+
+
+def _recover_by_sweep(stack: Stack, llm: ScriptedLlmGateway, dead_run: str) -> ReviewRun:
+    """Следующий воркер: проход очистки до первого сообщения, затем повторная доставка умершего
+    прогона и задача перезапуска. Возвращает перезапущенный прогон."""
+    stack.work(llm, 2, stale_limit=timedelta(0))
+    assert stack.run(dead_run).status is ReviewRunStatus.FAILED
+    assert stack.queue_depth(QUEUE_NAME) == 0
+    assert stack.queue_depth(DLQ_NAME) == 0
+    restarted = _latest(stack, dead_run)
+    assert str(restarted.id) != dead_run, "очистка не перезапустила прогон"
+    return restarted
+
+
+def _latest(stack: Stack, run_id: str) -> ReviewRun:
+    """Последний прогон на head прогона `run_id`."""
+    with SqlAlchemyUnitOfWork(stack.engine) as work:
+        latest = work.review_runs.find_latest(stack.run(run_id).merge_request_id, HEAD)
+    assert latest is not None
+    return latest
+
+
+def test_a_run_dead_in_the_model_call_is_restarted_without_a_webhook(stack: Stack) -> None:
+    run_id = accept(stack, open_pull(stack))
+    _die(stack, FakeLlmProvider([WorkerDied()]).gateway())
+
+    restarted = _recover_by_sweep(stack, _model(), run_id)
+
+    assert restarted.status is ReviewRunStatus.COMPLETED
+    assert len(stack.github.reviews_of(PR)) == 1
+    assert len(_inline_comments(stack)) == 1
+    # Захват умершего, `failure` очистки, блокировка перезапуском, его захват и итог.
+    checks = stack.github.check_runs
+    assert [c.conclusion for c in checks] == [None, "failure", None, None, "failure"]
+    assert [c.title == REVIEW_FAILED for c in checks] == [False, True, False, False, False]
+
+
+def test_a_run_dead_after_the_review_was_stored_is_restarted_without_duplicates(stack: Stack) -> None:
+    """Вторая сводка допустима, второе замечание к той же строке - нет."""
+    run_id = accept(stack, open_pull(stack))
+    stack.github.network_faults = [
+        NetworkFault("POST", rf"/repos/{REPO_FULL_NAME}/pulls/{PR}/reviews", WorkerDied(), stored=True)
+    ]
+    _die(stack, _model())
+    assert stack.run(run_id).status is ReviewRunStatus.PUBLISHING
+
+    restarted = _recover_by_sweep(stack, _model(), run_id)
+
+    assert restarted.status is ReviewRunStatus.COMPLETED
+    assert len(stack.github.reviews_of(PR)) == 2
+    assert len(_inline_comments(stack)) == 1
+    # Gate - итог перезапуска по находке, а не «Ревью не удалось» очистки.
+    gate = stack.github.check_runs[-1]
+    assert (gate.head_sha, gate.conclusion) == (HEAD, "failure")
+    assert gate.title != REVIEW_FAILED
+
+
+def test_a_second_death_on_the_same_head_is_not_restarted(stack: Stack) -> None:
+    run_id = accept(stack, open_pull(stack))
+    _die(stack, FakeLlmProvider([WorkerDied()]).gateway())
+    # Второй воркер вымел прогон, перезапустил его и умер на том же вызове модели.
+    with pytest.raises(WorkerDied):
+        stack.work(FakeLlmProvider([WorkerDied()]).gateway(), 2, stale_limit=timedelta(0))
+    second = _latest(stack, run_id)
+    assert str(second.id) != run_id
+    assert second.status is ReviewRunStatus.ANALYSING
+
+    stack.work(_model(), 1, stale_limit=timedelta(0))
+
+    assert _latest(stack, run_id).id == second.id, "третий прогон на том же head"
+    assert stack.run(second.id).status is ReviewRunStatus.FAILED
+    assert stack.unfinished_runs() == 0
+    assert stack.queue_depth(QUEUE_NAME) == 0
+    assert stack.github.reviews_of(PR) == []
+    gate = stack.github.check_runs[-1]
+    assert (gate.head_sha, gate.conclusion, gate.title) == (HEAD, "failure", REVIEW_FAILED)

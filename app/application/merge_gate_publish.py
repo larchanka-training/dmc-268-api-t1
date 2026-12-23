@@ -353,7 +353,8 @@ def settle_merge_gate(
                 repository.min_severity,
             )
         elif latest.status in {ReviewRunStatus.FAILED, ReviewRunStatus.CANCELLED}:
-            # Повторного ревью этим прогоном не будет: head ждёт push или ручной запуск.
+            # Повторного ревью этим прогоном не будет: head ждёт push, ручной запуск или
+            # перезапуск очисткой (`restart_swept_run`).
             current = build_failed_review_check()
         else:
             current = build_in_progress_check()

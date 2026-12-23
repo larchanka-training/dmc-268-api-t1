@@ -4,6 +4,7 @@
 Без брокера.
 """
 
+import contextlib
 import json
 import logging
 import signal
@@ -20,11 +21,22 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from app.application.review_pipeline import ReviewDeferred, ReviewNotStarted
 from app.config import Settings
+from app.domain.ids import new_id
 from app.domain.llm_errors import LlmTimeoutError
-from app.infrastructure.queue.rabbitmq import CONSUMER_ARGUMENTS, to_wire_message
+from app.infrastructure.container import Container
+from app.infrastructure.queue.rabbitmq import (
+    CONSUMER_ARGUMENTS,
+    RabbitMQJobQueue,
+    to_wire_message,
+)
 from app.infrastructure.telemetry import OtelStageTracer
 from app.worker import factory
-from app.worker.factory import StopRequest, Worker, build_review_handler
+from app.worker.factory import (
+    StopRequest,
+    Worker,
+    WorkerConfigError,
+    build_review_handler,
+)
 
 from ..application.test_review_pipeline import _run, _seed_run
 from ..fakes.llm_gateway import ScriptedLlmGateway, spent
@@ -247,6 +259,105 @@ def test_a_stop_signal_stops_the_worker_and_flushes_the_traces(
     assert seen == {"requested": True, "restored": True}
     assert flushed == [True]  # провайдер трейсов закрыт после выхода цикла
     assert signal.getsignal(signum) == before
+
+
+class _Exit:
+    """Порядок остановки `run_worker`: цикл, закрытие контейнера, выгрузка телеметрии."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.events: list[str] = []
+        self.loop_error: BaseException | None = None
+        self.close_error: Exception | None = None
+        self.maintenance: dict[str, Any] = {}
+        build_maintenance = factory.build_maintenance
+
+        def recording_maintenance(uow_factory: Any, **kwargs: Any) -> Any:
+            self.maintenance = kwargs
+            return build_maintenance(uow_factory, **kwargs)
+
+        async def aclose(container: Container) -> None:
+            self.events.append("close")
+            if self.close_error is not None:
+                raise self.close_error
+
+        monkeypatch.setattr(factory, "build_worker", lambda settings: self)
+        monkeypatch.setattr(factory, "build_maintenance", recording_maintenance)
+        monkeypatch.setattr(factory, "shutdown_tracing", lambda: self.events.append("telemetry"))
+        monkeypatch.setattr(Container, "aclose", aclose)
+        monkeypatch.setattr(logging.getLogger("app.worker.factory"), "disabled", False)
+
+    def run(self, handler: object, **kwargs: object) -> None:
+        self.events.append("loop")
+        if self.loop_error is not None:
+            raise self.loop_error
+
+    def start(self) -> None:
+        settings = Settings(
+            database_url="postgresql+psycopg://t:t@localhost/t",
+            rabbitmq_url="amqp://guest:guest@localhost//",
+            github_webhook_secret="s",
+            llm_backend="stub",
+        )
+        factory.run_worker(lambda: settings)
+
+
+@pytest.fixture
+def worker_exit(monkeypatch: pytest.MonkeyPatch) -> _Exit:
+    return _Exit(monkeypatch)
+
+
+def test_the_worker_hands_its_publisher_to_the_maintenance_pass(worker_exit: _Exit) -> None:
+    """Без очереди выметенный прогон не перезапускается (#224)."""
+    worker_exit.start()
+
+    assert isinstance(worker_exit.maintenance["queue"], RabbitMQJobQueue)
+    assert worker_exit.maintenance["new_id"] is new_id
+
+
+def test_the_container_is_closed_after_the_loop_and_before_the_telemetry(worker_exit: _Exit) -> None:
+    worker_exit.start()
+
+    assert worker_exit.events == ["loop", "close", "telemetry"]
+
+
+def test_the_container_is_closed_when_the_loop_raises(worker_exit: _Exit) -> None:
+    worker_exit.loop_error = RuntimeError("соединение потеряно")
+
+    with pytest.raises(RuntimeError, match="соединение потеряно"):
+        worker_exit.start()
+
+    assert worker_exit.events == ["loop", "close", "telemetry"]
+
+
+def test_the_container_is_closed_when_the_worker_does_not_start(
+    worker_exit: _Exit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Сбой сборки после контейнера. Телеметрию не закрываем: ошибку старта ещё запишет excepthook."""
+
+    def broken(*args: object) -> None:
+        raise WorkerConfigError("нет промптов")
+
+    monkeypatch.setattr(factory, "load_checked_prompt_texts", broken)
+
+    with pytest.raises(WorkerConfigError, match="нет промптов"):
+        worker_exit.start()
+
+    assert worker_exit.events == ["close"]
+
+
+@pytest.mark.parametrize("loop_error", [None, RuntimeError("соединение потеряно")], ids=["stop", "crash"])
+def test_a_failing_close_hides_neither_the_error_nor_the_telemetry(
+    worker_exit: _Exit, loop_error: Exception | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    worker_exit.loop_error = loop_error
+    worker_exit.close_error = OSError("закрытие не удалось")
+
+    with contextlib.nullcontext() if loop_error is None else pytest.raises(RuntimeError, match="соединение потеряно"):
+        worker_exit.start()
+
+    assert worker_exit.events == ["loop", "close", "telemetry"]
+    (record,) = [r for r in caplog.records if r.name == "app.worker.factory" and r.levelno == logging.ERROR]
+    assert record.exc_info is not None and record.exc_info[1] is worker_exit.close_error
 
 
 def test_worker_connection_has_heartbeat_enabled(monkeypatch) -> None:

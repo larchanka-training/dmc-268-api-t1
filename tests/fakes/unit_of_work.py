@@ -298,6 +298,14 @@ class FakeReviewRunRepo:
         ]
         return max(runs, key=lambda r: (r.created_at, r.id), default=None)
 
+    def count_failed(self, merge_request_id: UUID, head_sha: str) -> int:
+        return sum(
+            r.merge_request_id == merge_request_id
+            and r.head_sha == head_sha
+            and r.status is ReviewRunStatus.FAILED
+            for r in self._by_id.values()
+        )
+
     def list_unfinished(self) -> list[ReviewRun]:
         return [r for r in self._by_id.values() if r.status not in TERMINAL_STATUSES]
 

@@ -8,6 +8,7 @@
 Решение по сообщению — чистая `decide` (ACK / RETRY / DEAD_LETTER), здесь только вызовы канала.
 """
 
+import asyncio
 import contextlib
 import logging
 import signal
@@ -19,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FrameType
 from typing import Protocol
+from uuid import UUID
 
 import pika
 from opentelemetry import trace
@@ -35,6 +37,7 @@ from app.application.ports import (
     UnitOfWork,
     VcsGateway,
 )
+from app.application.ports.job_queue import JobQueue
 from app.application.ports.llm_gateway import LlmGateway
 from app.application.ports.run_outcome import NO_RUN_OUTCOME, RunOutcomeRecorder
 from app.application.ports.webhook_deliveries import WebhookDeliveries
@@ -48,6 +51,7 @@ from app.domain.prompt import PromptTexts, check_window_config
 from app.domain.webhook_redelivery import RedeliveryPolicy
 from app.infrastructure.container import (
     WORKER_VCS_LIMITS,
+    Container,
     build_breakers,
     build_container,
     build_llm_balance,
@@ -614,6 +618,8 @@ def build_maintenance(
     run_outcome: RunOutcomeRecorder = NO_RUN_OUTCOME,
     vcs: VcsGateway | None = None,
     installations: InstallationCatalog | None = None,
+    queue: JobQueue | None = None,
+    new_id: Callable[[], UUID] | None = None,
     payload_retention: timedelta = timedelta(days=30),
     payload_expiry_batch: int = 200,
 ) -> Callable[[], None]:
@@ -625,7 +631,8 @@ def build_maintenance(
     идёт реже прохода — не чаще `redelivery_interval`; время его попытки
     запоминается и при сбое, чтобы отказ лимита не повторялся каждую минуту.
     Выметенные прогоны — терминальные исходы, их пишет `run_outcome`, как и
-    пайплайн свои; gate их head выставляется через `vcs` и `installations`.
+    пайплайн свои; gate их head выставляется через `vcs` и `installations`, а с `queue` и
+    `new_id` они ещё и перезапускаются (#224).
     """
     last_redelivery: datetime | None = None
 
@@ -640,6 +647,8 @@ def build_maintenance(
                 run_outcome=run_outcome,
                 vcs=vcs,
                 installations=installations,
+                queue=queue,
+                new_id=new_id,
             )
             if swept:
                 logger.warning("зависших прогонов переведено в failed: %d", swept)
@@ -738,47 +747,66 @@ def run_worker(load_settings: Callable[[], Settings]) -> None:
     breakers = build_breakers(settings)
     instrument_circuit_breakers(breakers.all())
     container = build_container(settings, vcs_limits=WORKER_VCS_LIMITS, breakers=breakers)
-    instrument_engine(container.engine)
-    instrument_pool(container.engine, settings.db_pool_size, settings.db_max_overflow)
-    prompt_texts = load_checked_prompt_texts(settings, DEFAULT_PROMPTS_DIR)
-    # Собрать адаптер модели сразу: порядок провайдеров уходит в лог при старте.
-    container.llm_gateway()
-    # Баланс провайдера - там, где код может уйти Eurorouter: основным или фоллбэком.
-    if settings.llm_backend == "eurorouter" or settings.llm_hosted_fallback:
-        instrument_llm_balance(build_llm_balance(settings))
-    # Один адаптер на оба потребителя: запись исходов — общая бизнес-метрика
-    # пайплайна и прохода очистки.
-    run_outcome = OtelRunOutcomeRecorder()
-    sweep = build_maintenance(
-        container.unit_of_work,
-        stale_limit=timedelta(seconds=settings.stale_run_timeout_seconds),
-        queued_limit=timedelta(seconds=settings.queued_run_timeout_seconds),
-        now=lambda: datetime.now(UTC),
-        redeliver=build_redelivery(
-            settings,
-            container.webhook_deliveries,
-            container.redelivery_vcs_gateway,
+    try:
+        instrument_engine(container.engine)
+        instrument_pool(container.engine, settings.db_pool_size, settings.db_max_overflow)
+        prompt_texts = load_checked_prompt_texts(settings, DEFAULT_PROMPTS_DIR)
+        # Собрать адаптер модели сразу: порядок провайдеров уходит в лог при старте.
+        container.llm_gateway()
+        # Баланс провайдера - там, где код может уйти Eurorouter: основным или фоллбэком.
+        if settings.llm_backend == "eurorouter" or settings.llm_hosted_fallback:
+            instrument_llm_balance(build_llm_balance(settings))
+        # Один адаптер на оба потребителя: запись исходов — общая бизнес-метрика
+        # пайплайна и прохода очистки.
+        run_outcome = OtelRunOutcomeRecorder()
+        sweep = build_maintenance(
+            container.unit_of_work,
+            stale_limit=timedelta(seconds=settings.stale_run_timeout_seconds),
+            queued_limit=timedelta(seconds=settings.queued_run_timeout_seconds),
             now=lambda: datetime.now(UTC),
-        ),
-        redelivery_interval=timedelta(seconds=settings.webhook_redelivery_interval_seconds),
-        run_outcome=run_outcome,
-        # Шлюз без ожидания лимита, как у повтора доставок: проход идёт в consume-цикле.
-        vcs=container.redelivery_vcs_gateway(),
-        installations=container.installation_catalog(),
-        payload_retention=timedelta(days=settings.context_payload_retention_days),
-        payload_expiry_batch=settings.context_payload_expiry_batch,
-    )
-    handler = build_review_handler(
-        container,
-        context_limits(settings),
-        llm_limits(settings),
-        prompt_texts,
-        run_outcome=run_outcome,
-        billing_enabled=settings.billing_enabled,
-        paused_for=lambda: deferral(breakers.vcs, list(breakers.llm.values())),
-    )
+            redeliver=build_redelivery(
+                settings,
+                container.webhook_deliveries,
+                container.redelivery_vcs_gateway,
+                now=lambda: datetime.now(UTC),
+            ),
+            redelivery_interval=timedelta(seconds=settings.webhook_redelivery_interval_seconds),
+            run_outcome=run_outcome,
+            # Шлюз без ожидания лимита, как у повтора доставок: проход идёт в consume-цикле.
+            vcs=container.redelivery_vcs_gateway(),
+            installations=container.installation_catalog(),
+            queue=container.job_queue(),
+            new_id=new_id,
+            payload_retention=timedelta(days=settings.context_payload_retention_days),
+            payload_expiry_batch=settings.context_payload_expiry_batch,
+        )
+        handler = build_review_handler(
+            container,
+            context_limits(settings),
+            llm_limits(settings),
+            prompt_texts,
+            run_outcome=run_outcome,
+            billing_enabled=settings.billing_enabled,
+            paused_for=lambda: deferral(breakers.vcs, list(breakers.llm.values())),
+        )
+    except BaseException:
+        # Телеметрия остаётся открытой: ошибку старта ещё запишет excepthook.
+        _close_container(container)
+        raise
     with stop_on_signals() as stop:
         try:
             build_worker(settings).run(handler, sweep=sweep, stop=stop)
         finally:
+            # Цикл вышел: потоки обработчика и очистки закончились, издатель больше не нужен.
+            # До телеметрии, чтобы сбой закрытия ушёл в Loki.
+            _close_container(container)
             shutdown_tracing()
+
+
+def _close_container(container: Container) -> None:
+    """Закрыть издателя очистки на выходе воркера. Сбой пишется в лог и не подменяет причину
+    выхода. До ~4 с — в запасе 60 с грейса остановки (`local.worker_stop_seconds` в infra)."""
+    try:
+        asyncio.run(container.aclose())
+    except Exception:
+        logger.exception("контейнер воркера не закрылся")

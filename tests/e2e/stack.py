@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -46,6 +46,7 @@ from app.domain.entities import (
     ReviewRunStep,
 )
 from app.domain.enums import Provider
+from app.domain.ids import new_id
 from app.infrastructure.cache.memory import InMemoryCacheStore
 from app.infrastructure.container import (
     SERVICE_STATUS_TTL_SECONDS,
@@ -68,6 +69,7 @@ from app.infrastructure.queue.rabbitmq import (
 from app.infrastructure.vcs.github import GitHubVcsGateway
 from app.infrastructure.vcs.github_auth import GitHubAppAuth
 from app.worker.factory import (
+    build_maintenance,
     build_review_handler,
     build_worker,
     context_limits,
@@ -188,6 +190,7 @@ class Stack:
         timeout: float = WORK_TIMEOUT_SECONDS,
         paused_for: Callable[[], float | None] = lambda: None,
         max_defer: float = 0.0,
+        stale_limit: timedelta | None = None,
     ) -> None:
         """Воркер обрабатывает `messages` сообщений из очереди и останавливается.
 
@@ -195,6 +198,8 @@ class Stack:
         дедлайном: зависание роняет тест, а не весь прогон CI. `paused_for` —
         пауза breaker'ов (#294); отложенное сообщение возвращается через
         `max_defer` секунд, по умолчанию сразу: часы breaker'а у сценария свои.
+        `stale_limit` включает проход очистки с этим порогом, собранный как в `run_worker`:
+        он идёт один раз, до первого сообщения.
         """
         container = self.container(llm)
         handler = build_review_handler(
@@ -204,12 +209,23 @@ class Stack:
             load_checked_prompt_texts(self.settings, DEFAULT_PROMPTS_DIR),
             paused_for=paused_for,
         )
+        sweep = None if stale_limit is None else build_maintenance(
+            container.unit_of_work,
+            stale_limit=stale_limit,
+            queued_limit=stale_limit,
+            now=lambda: datetime.now(UTC),
+            # Не `redelivery_vcs_gateway`: тот собирает клиент к настоящему GitHub.
+            vcs=container.vcs_gateway(),
+            installations=container.installation_catalog(),
+            queue=container.job_queue(),
+            new_id=new_id,
+        )
         worker = build_worker(self.settings)
         errors: list[BaseException] = []
 
         def consume() -> None:
             try:
-                worker.run(handler, limit=messages, max_defer=max_defer)
+                worker.run(handler, limit=messages, sweep=sweep, max_defer=max_defer)
             except BaseException as error:  # noqa: BLE001 — переносится в поток теста
                 errors.append(error)
 
@@ -326,7 +342,7 @@ def process_container(
         # Кабинет ходит в тот же поддельный GitHub: свои лимиты стенду не нужны.
         _cabinet_vcs_gateway=gateway,
         _vcs_limits=WORKER_VCS_LIMITS,
-        _installation_catalog=FakeInstallationCatalog([]),
+        _installation_catalog=FakeInstallationCatalog(installation_ids={REPO_FULL_NAME: INSTALLATION_ID}),
         _oauth_providers={},
         _cache_store=InMemoryCacheStore(),
         _run_diff_cache=InMemoryCacheStore(max_entries=24),

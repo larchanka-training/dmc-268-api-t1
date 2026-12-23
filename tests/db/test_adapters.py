@@ -1301,6 +1301,34 @@ def test_latest_run_on_a_head_is_the_newest_in_any_status(uow) -> None:
     assert nothing is None
 
 
+def test_count_failed_takes_only_failed_runs_of_the_pr_and_head(uow) -> None:
+    """#224: предел автоматических перезапусков — по упавшим прогонам PR на этом head."""
+    with uow as work:
+        repo = a_repository()
+        work.repositories.add(repo)
+        mr, other_mr = a_merge_request(repo.id), replace(a_merge_request(repo.id), number=2)
+        work.merge_requests.add(mr)
+        work.merge_requests.add(other_mr)
+        failed = replace(
+            a_run(mr.id), status=ReviewRunStatus.FAILED, failed_stage=ReviewRunStatus.ANALYSING
+        )
+        for run in (
+            failed,
+            replace(failed, id=new_id()),
+            replace(a_run(mr.id), status=ReviewRunStatus.COMPLETED),
+            replace(a_run(mr.id), status=ReviewRunStatus.CANCELLED),
+            a_run(mr.id),
+            replace(failed, id=new_id(), head_sha="other"),
+            replace(failed, id=new_id(), merge_request_id=other_mr.id),
+        ):
+            work.review_runs.add(run)
+        work.commit()
+
+    with uow as work:
+        assert work.review_runs.count_failed(mr.id, "abc123") == 2
+        assert work.review_runs.count_failed(mr.id, "missing") == 0
+
+
 # --- биллинг (`review-billing`) ---------------------------------------------------
 
 

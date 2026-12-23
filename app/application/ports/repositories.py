@@ -124,6 +124,10 @@ class ReviewRunRepo(Protocol):
         ревью сейчас отвечает за merge gate head-коммита."""
         ...
 
+    def count_failed(self, merge_request_id: UUID, head_sha: str) -> int:
+        """Сколько прогонов на этот коммит в `failed`: предел автоматических перезапусков."""
+        ...
+
     def list_unfinished(self) -> list[ReviewRun]: ...
 
     def list_unpublished_failures(self, merge_request_id: UUID) -> list[ReviewRun]:
