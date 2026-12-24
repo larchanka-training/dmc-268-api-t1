@@ -13,6 +13,7 @@
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import UUID
 
@@ -30,7 +31,8 @@ from app.application.ports.vcs_gateway import VcsGateway
 from app.application.repo_config_loader import load_repo_rules
 from app.domain.code_context import language_for_path
 from app.domain.diff_parser import filter_diff_files, parse_diff
-from app.domain.entities import ParsedFile, ReviewJob
+from app.domain.entities import ParsedFile, ReviewedHunk, ReviewJob
+from app.domain.review_scope import review_scope, split_segments
 from app.domain.vcs_errors import DiffTooLargeError, VcsError, VcsFileTooLargeError
 
 logger = logging.getLogger(__name__)
@@ -43,6 +45,20 @@ logger = logging.getLogger(__name__)
 # Значение — из памяти воркера, а не кабинетного `RUN_DIFF_MAX_LINES`. Константа, а не
 # настройка: она держит память процесса и от стенда не зависит.
 REVIEW_DIFF_MAX_LINES = 200_000
+
+
+@dataclass(frozen=True, slots=True)
+class JournalSource:
+    """Откуда инкрементальный прогон берёт область (change `incremental-review`).
+
+    Дайджест конфигурации зависит от правил, а они читаются внутри сборки - поэтому функции.
+    `entries` читает журнал своей короткой транзакцией: держать её через обращения к GitHub
+    нельзя. Ручной прогон читает журнал тоже: по нему пишутся позиции и удаления.
+    """
+
+    config_digest: Callable[[str], str]
+    entries: Callable[[str], Sequence[ReviewedHunk]]
+    manual: bool = False
 
 
 def fetch_review_diff(job: ReviewJob, vcs: VcsGateway, *, max_bytes: int) -> str:
@@ -82,7 +98,9 @@ def build_review_context(
     review_run_id: UUID,
     now: datetime,
     new_id: Callable[[], UUID],
+    journal: JournalSource | None = None,
 ) -> AssembledContext:
+    """С `journal` контекст собирается только по непроверенным hunk'ам (`incremental-review`)."""
     files = parse_diff(diff)
     pr_context = _fetch_pr_context(job, vcs)
     rules = load_repo_rules(
@@ -95,11 +113,22 @@ def build_review_context(
         cache_ttl_seconds=limits.rules_cache_ttl_seconds,
         now=now,
     )
-    sources, skipped = _fetch_sources(
-        job, filter_diff_files(files, max_file_bytes=limits.diff_file_max_bytes), vcs, limits
-    )
+    reviewable = filter_diff_files(files, max_file_bytes=limits.diff_file_max_bytes)
+    scope = None
+    config = ""
+    if journal is not None:
+        config = journal.config_digest(rules.digest)
+        scope = review_scope(
+            (hunk for file in reviewable for hunk in split_segments(file).hunks),
+            journal.entries(config),
+            config,
+            manual=journal.manual,
+        )
+        in_scope = {hunk.file_path for hunk in scope.hunks}
+        reviewable = [f for f in reviewable if f.file_path in in_scope]
+    sources, skipped = _fetch_sources(job, reviewable, vcs, limits)
     asts, parse_failed = _collect_asts(job, sources, extractor)
-    return assemble_context(
+    assembled = assemble_context(
         job,
         files,
         rules,
@@ -111,7 +140,9 @@ def build_review_context(
         review_run_id=review_run_id,
         now=now,
         new_id=new_id,
+        scope=scope,
     )
+    return replace(assembled, config_digest=config)
 
 
 def _fetch_pr_context(job: ReviewJob, vcs: VcsGateway) -> PrContext:

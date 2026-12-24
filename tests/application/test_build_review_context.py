@@ -10,11 +10,14 @@ import pytest
 from app.application.context_assembly import AssembledContext, ContextLimits
 from app.application.use_cases.build_review_context import (
     REVIEW_DIFF_MAX_LINES,
+    JournalSource,
     build_review_context,
     fetch_review_diff,
 )
-from app.domain.entities import Definition, FileOutline, ReviewJob
-from app.domain.enums import DefinitionKind, Language
+from app.domain.diff_parser import parse_diff
+from app.domain.entities import Definition, FileOutline, Hunk, ReviewedHunk, ReviewJob
+from app.domain.enums import DefinitionKind, Language, RecheckReason
+from app.domain.review_scope import hunk_digest
 from app.domain.vcs_errors import DiffTooLargeError, VcsError
 
 from ..fakes.context import FakeCache, FakeExtractor
@@ -280,3 +283,133 @@ def test_pr_metadata_failure_does_not_fail_the_run() -> None:
     body = _build(vcs).payload.body
     assert [item["part"] for item in body["pull_request_context"]] == ["commit"]
     assert {"part": "pr_metadata", "reason": "unavailable"} in body["omitted"]
+
+
+# --- incremental-review: область по журналу -------------------------------------------------
+
+TWO_HUNKS = (
+    "diff --git a/app/repo.py b/app/repo.py\n--- a/app/repo.py\n+++ b/app/repo.py\n"
+    "@@ -1,2 +1,3 @@\n a = 1\n+b = 2\n c = 3\n"
+    "@@ -20,2 +21,3 @@\n x = 1\n+y = 2\n z = 3\n"
+)
+TWO_HUNKS_SOURCE = "\n".join(
+    ["a = 1", "b = 2", "c = 3", *(f"v{n} = {n}" for n in range(17)), "x = 1", "y = 2", "z = 3", ""]
+)
+
+
+class _Journal:
+    """Записи журнала по дайджесту конфигурации; чтения записываются."""
+
+    def __init__(self, *covered: Hunk, reason: RecheckReason | None = None) -> None:
+        self.entries = [_entry(hunk, reason=reason) for hunk in covered]
+        self.reads: list[str] = []
+
+    def source(self, *, manual: bool = False) -> JournalSource:
+        def read(config: str) -> list[ReviewedHunk]:
+            self.reads.append(config)
+            return self.entries
+
+        return JournalSource(config_digest=lambda rules: "config", entries=read, manual=manual)
+
+
+def _entry(hunk: Hunk, position: int = 0, reason: RecheckReason | None = None) -> ReviewedHunk:
+    return ReviewedHunk(
+        id=UUID(int=50), merge_request_id=UUID(int=3), path=hunk.file_path, hunk_digest=hunk_digest(hunk),
+        config_digest="config", review_run_id=UUID(int=4), recheck_reason=reason, positions=(position,),
+        created_at=NOW, updated_at=NOW,
+    )
+
+
+def _build_scoped(vcs: FakeVcs, journal: _Journal, *, manual: bool = False) -> AssembledContext:
+    return build_review_context(
+        JOB, vcs.diff, vcs=vcs, extractor=FakeExtractor(), cache=FakeCache(), limits=LIMITS,
+        review_run_id=JOB.review_run_id, now=NOW, new_id=lambda: UUID(int=9), journal=journal.source(manual=manual),
+    )
+
+
+def _shown_text(result: AssembledContext) -> str:
+    return "".join(item["hunk"] for item in result.payload.body["diff"])
+
+
+def test_a_partly_scoped_file_is_not_expanded() -> None:
+    """Окно вокруг одного hunk'а показало бы изменения другого как неизменённый код."""
+    vcs = FakeVcs(diff=TWO_HUNKS, files={("app/repo.py", HEAD): TWO_HUNKS_SOURCE})
+    first, second = parse_diff(TWO_HUNKS)[0].hunks
+
+    result = _build_scoped(vcs, _Journal(first))
+
+    assert result.hunks == (second,)
+    assert result.payload.tiers == ("diff",)
+    assert "+b = 2" not in _shown_text(result) and "+y = 2" in _shown_text(result)
+    assert result.scope is not None and result.scope.covered == (first,)
+    assert result.config_digest == "config"
+
+
+def test_a_file_shown_whole_is_expanded_even_with_a_journal() -> None:
+    vcs = FakeVcs(diff=TWO_HUNKS, files={("app/repo.py", HEAD): TWO_HUNKS_SOURCE})
+
+    result = _build_scoped(vcs, _Journal())
+
+    assert result.payload.tiers == ("diff", "whole_file")
+
+
+def test_a_fully_shown_segmented_file_is_expanded() -> None:
+    lines = [line for n in range(22) for line in (f"def f{n}():", "    a = 1", "    return a", "")]
+    source = "\n".join(lines) + "\n"
+    diff = (
+        "diff --git a/new.py b/new.py\nnew file mode 100644\n--- /dev/null\n+++ b/new.py\n"
+        f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+    )
+
+    result = _build_scoped(FakeVcs(diff=diff, files={("new.py", HEAD): source}), _Journal())
+
+    assert len(result.hunks) == 22
+    assert result.payload.tiers == ("diff", "whole_file")
+    [item] = result.payload.body["diff"]
+    assert f"@@ -0,0 +1,{len(lines)} @@" in item["hunk"]
+    assert result.coverage.reviewed == ("new.py",)
+
+
+def test_sources_are_fetched_only_for_files_in_scope() -> None:
+    diff = _file_diff("app/a.py") + _file_diff("app/b.py")
+    vcs = FakeVcs(diff=diff, files={("app/a.py", HEAD): SOURCE, ("app/b.py", HEAD): SOURCE})
+    [a], [_] = (file.hunks for file in parse_diff(diff))
+    journal = _Journal(a)
+
+    result = _build_scoped(vcs, journal)
+
+    fetched = [c[2] for c in vcs.calls if c[0] == "file" and c[3] == HEAD]
+    assert fetched == ["app/b.py"]
+    assert result.coverage.previously == ("app/a.py",)
+    assert journal.reads == ["config"]
+
+
+def test_a_manual_run_shows_the_whole_diff() -> None:
+    vcs = FakeVcs(diff=TWO_HUNKS)
+    hunks = parse_diff(TWO_HUNKS)[0].hunks
+
+    result = _build_scoped(vcs, _Journal(*hunks), manual=True)
+
+    assert result.hunks == hunks
+
+
+def test_the_context_names_files_whose_rule_did_not_fit() -> None:
+    rules = "## Api\n\n- pattern: app/**\n\n" + "".join(f"{n}. {'проверка ' * 20}\n" for n in range(1, 10))
+    vcs = FakeVcs(diff=_file_diff("app/a.py"), files={(".review/rules.md", BASE): rules})
+
+    result = _build(vcs, limits=replace(LIMITS, rules_max_tokens=10))
+
+    assert result.rules_budget_paths == {"app/a.py"}
+    assert not result.rules_unavailable
+
+
+def test_the_context_tells_that_rules_were_not_read() -> None:
+    class BrokenRules(FakeVcs):
+        def fetch_file(self, repo_full_name: str, path: str, sha: str, installation_id: int, *, max_bytes: int) -> str | None:
+            if path == ".review/rules.md":
+                raise VcsError("нет связи")
+            return super().fetch_file(repo_full_name, path, sha, installation_id, max_bytes=max_bytes)
+
+    result = _build(BrokenRules(diff=_file_diff("app/a.py")))
+
+    assert result.rules_unavailable
