@@ -201,7 +201,7 @@ def test_three_pushes_during_analysis_publish_only_the_last_head(stack: Stack) -
     assert len(llm.requests) == 4
     assert stack.steps(run_ids[1]) == []
     last = {check.head_sha: check.status for check in stack.github.check_runs}
-    assert last == {heads[0]: "completed", heads[2]: "completed"}
+    assert last == dict.fromkeys(heads, "completed")
     assert stack.queue_depth(DLQ_NAME) == 0
 
 
@@ -226,5 +226,36 @@ def test_deliveries_of_two_pushes_in_reverse_order_keep_the_run_of_the_last_head
     assert stack.run(run_c).status is ReviewRunStatus.COMPLETED
     assert stack.run(run_b).status is ReviewRunStatus.CANCELLED
     assert [review.commit_id for review in stack.github.reviews_of(PR)] == [head_c]
-    assert [(c.head_sha, c.conclusion) for c in stack.github.check_runs] == [(head_c, None), (head_c, "failure")]
+    assert [(c.head_sha, c.conclusion) for c in stack.github.check_runs] == [
+        (head_c, None),
+        (head_c, "failure"),
+        (head_b, "failure"),
+    ]
+    assert stack.queue_depth(DLQ_NAME) == 0
+
+
+def test_a_rollback_read_with_a_lag_does_not_leave_the_check_in_progress(stack: Stack) -> None:
+    """Push A, push B, force-push назад на A: приём ставит на A «Идёт ревью», а отставший
+    `GET pulls/{n}` воркера ещё отдаёт B - прогон отменён, и check получает итог."""
+    stack.settings = stack.settings.model_copy(update={"incremental_review_enabled": True})
+    client = TestClient(stack.api())
+    head_a, head_b = "e1" * 20, "e2" * 20
+    stack.github.commit(head_a, parent=BASE)
+    stack.github.commit(head_b, parent=head_a)
+    response_a = deliver(client, _push(stack, head_a, V1), action="opened")
+    response_b = deliver(client, _push(stack, head_b, V2), action="synchronize")
+    assert (response_a.status_code, response_b.status_code) == (202, 202)
+    pull_b = stack.github.pulls[PR]
+    stack.work(ScriptedLlmGateway([review_response()]), 2)
+    assert stack.run(response_a.json()["id"]).status is ReviewRunStatus.CANCELLED
+
+    rollback = deliver(client, _push(stack, head_a, V1), action="synchronize")
+    assert rollback.status_code == 202, rollback.text
+    assert stack.github.check_runs[-1].status == "in_progress"
+    stack.github.pulls[PR] = pull_b
+    stack.work(ScriptedLlmGateway([]), 1)
+
+    assert stack.run(rollback.json()["id"]).status is ReviewRunStatus.CANCELLED
+    last = stack.github.check_runs[-1]
+    assert (last.head_sha, last.status, last.conclusion) == (head_a, "completed", "failure")
     assert stack.queue_depth(DLQ_NAME) == 0

@@ -468,7 +468,7 @@ def test_three_pushes_during_analysis_publish_only_the_last_head() -> None:
     # По два вызова модели у A и C; задача B модель не звала и дифф не брала.
     assert len(llm.requests) == 4
     assert uow.review_run_steps.list_for_run(jobs[1].review_run_id) == []
-    # На прежних коммитах «Идёт ревью» не осталось: у A - итог отмены, у B check не появлялся.
+    # На прежних коммитах «Идёт ревью» не осталось: у A и B - итог отмены.
     last = {check.head_sha: check.status for check in github.check_runs}
-    assert last == {job_a.head_sha: "completed", head_c: "completed"}
+    assert last == {job_a.head_sha: "completed", head_b: "completed", head_c: "completed"}
     assert github.unexpected == []

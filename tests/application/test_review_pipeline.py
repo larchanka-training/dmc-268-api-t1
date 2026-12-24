@@ -2209,8 +2209,9 @@ def test_a_queued_run_of_a_previous_head_is_cancelled_without_fetching_the_diff(
 
     assert _stored_run(uow).status is ReviewRunStatus.CANCELLED
     assert vcs.compare_requests == [(FRESH_HEAD, JOB.head_sha)]
-    # «Идёт ревью» на прежнем коммите не появлялось.
-    assert (vcs.attempted_checks, vcs.publications) == ([], [])
+    # «Идёт ревью» захват не ставил, а поставленное приёмом сменил бы итог отмены.
+    assert vcs.publications == []
+    assert vcs.attempted_checks == [build_failed_review_check()]
     assert uow.review_run_steps.list_for_run(JOB.review_run_id) == []
     assert [r.fresh_head_sha for r in caplog.records if hasattr(r, "fresh_head_sha")] == [FRESH_HEAD]
 
@@ -2398,6 +2399,17 @@ def test_a_run_cancelled_while_its_head_was_compared_is_acknowledged() -> None:
 
     assert _stored_run(uow).status is ReviewRunStatus.CANCELLED
     assert vcs.attempted_checks == []
+
+
+def test_a_failed_gate_after_the_first_check_still_acknowledges() -> None:
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+    vcs = _superseded_vcs(CommitComparison.BEHIND)
+    vcs.check_error = VcsError("check run не принят")
+
+    _run(uow, ScriptedLlmGateway([]), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.CANCELLED
 
 
 def test_a_database_error_at_the_first_check_leaves_the_run_queued() -> None:

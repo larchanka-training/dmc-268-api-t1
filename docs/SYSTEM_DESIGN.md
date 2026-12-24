@@ -283,6 +283,7 @@ sequenceDiagram
     break INCREMENTAL_REVIEW_ENABLED и коммит прогона — предок свежего head PR
         W->>GH: head PR и compare (сбой — прогон идёт дальше)
         W->>DB: ReviewRun queued → cancelled
+        W->>GH: итог на head прогона (best-effort)
         W->>MQ: ack без диффа и модели
     end
     Note over W,DB: каждый коммит записи прогона шлёт NOTIFY — API отдаёт событие кабинету по SSE

@@ -150,8 +150,10 @@ def _superseding_head(
     return head
 
 
-def _cancel_unclaimed(uow: UnitOfWork, run: ReviewRun, now: datetime) -> None:
-    """Отменить вытесненный прогон, ещё не захваченный: из `queued`, не тронутого другими."""
+def _cancel_unclaimed(uow: UnitOfWork, run: ReviewRun, now: datetime) -> bool:
+    """Отменить вытесненный прогон, ещё не захваченный: из `queued`, не тронутого другими.
+
+    `False` - прогон уже изменил кто-то другой, отмены не было."""
     cancelled = advance(run, ReviewRunStatus.CANCELLED, now).unwrap()
     try:
         with uow:
@@ -159,8 +161,10 @@ def _cancel_unclaimed(uow: UnitOfWork, run: ReviewRun, now: datetime) -> None:
             uow.commit()
     except RunStateConflict:
         logger.warning("прогон изменён другим, сообщение подтверждается")
+        return False
     except Exception as exc:
         raise ReviewNotStarted(f"прогон {run.id} не отменён") from exc
+    return True
 
 
 def _discard_cancelled(
@@ -468,10 +472,13 @@ def run_review(
     # До захвата: на паузе прогон ждёт в `queued`, а не падает на таймаутах провайдера.
     if (wait := paused_for()) is not None:
         raise ReviewDeferred(wait)
-    # Тоже до захвата: вытесненный прогон не ставит «Идёт ревью» на прежний коммит. Отмену,
+    # Тоже до захвата: сам воркер не ставит «Идёт ревью» вытесненному прогону. Отмену,
     # случившуюся, пока шла сверка, поймает захват.
     if incremental_review_enabled and _superseding_head(job, run, vcs_gateway, _SUPERSEDED_AT_CLAIM):
-        _cancel_unclaimed(uow, run, now())
+        if _cancel_unclaimed(uow, run, now()):
+            # «Идёт ревью» мог поставить приём (откат head на коммит с отменённым прогоном):
+            # без итога он остался бы навсегда.
+            _settle_own_head(uow, vcs_gateway, job, run, failure="check run вытесненного прогона")
         return
 
     started_at = monotonic()
