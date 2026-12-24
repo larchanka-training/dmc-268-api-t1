@@ -636,11 +636,15 @@ def test_a_rule_that_did_not_fit_keeps_its_files_for_recheck(pr: _Pr) -> None:
 # --- длинные пути ----------------------------------------------------------------------------
 
 
-def test_a_path_too_long_for_the_index_is_not_journaled_and_is_reviewed_again(pr: _Pr) -> None:
+@pytest.mark.parametrize("cyrillic", [False, True])
+def test_a_path_too_long_for_the_index_is_not_journaled_and_is_reviewed_again(pr: _Pr, cyrillic: bool) -> None:
     """Ключ btree не длиннее 2704 байт: без предела запись журнала падала бы после публикации на
     каждом push. Путь случайный - повторы PostgreSQL сжал бы."""
     long = "src/" + "/".join(hashlib.sha256(str(n).encode()).hexdigest() for n in range(48)) + ".py"
-    assert len(long) > 3_000
+    if cyrillic:
+        # Предел ключа - в байтах: символов меньше 2048, а байт больше.
+        long = long[:1_800].translate(str.maketrans("0123456789abcdef", "абвгдежзиклмнопр"))
+    assert len(long.encode()) > 3_000 and (len(long) < 2_048) is cyrillic
     diff = _one(long) + _one("b.py")
 
     first = pr.review(diff)
@@ -681,6 +685,20 @@ def test_the_default_summary_does_not_deny_open_threads(pr: _Pr, open_thread: bo
     body = pr.vcs.publications[-1][0]
     assert ("В новых изменениях замечаний нет." in body) is open_thread
     assert ("Критичных проблем в диффе не обнаружено." in body) is not open_thread
+
+
+@pytest.mark.parametrize(("severity", "kept"), [("critical", True), ("high", False)])
+def test_the_model_summary_stays_only_with_new_blocking_findings(
+    pr: _Pr, monkeypatch: pytest.MonkeyPatch, severity: str, kept: bool
+) -> None:
+    """Порог репозитория - `critical`: при новых находках ниже порога «проблем нет» тоже спорит с gate."""
+    pr.review(TWO_FILES, finding_json("a.py", 2, "дыра", severity="critical"))
+    pr.vcs.thread_states = {root: ReviewThreadState(resolved=False, line=None) for root in _roots(pr)}
+    monkeypatch.setattr(llm_fakes, "SUMMARY", {"problem": "СВОДКА МОДЕЛИ", "positives": [], "effort": "час"})
+
+    pr.review(_one("a.py") + _one("b.py", "changed"), finding_json("b.py", 2, "новое", severity=severity))
+
+    assert ("СВОДКА МОДЕЛИ" in pr.vcs.publications[-1][0]) is kept
 
 
 def _roots(pr: _Pr) -> list[str]:

@@ -120,8 +120,11 @@ def publish_review(
         ]
         if blocking:
             open_threads = (len(blocking), repository.min_severity)
-    # Открытых тредов модель не видит: без новых находок её сводка («проблем нет») спорила бы с gate.
-    contradicts = not findings and open_threads is not None
+    # Открытых тредов модель не видит: без новых находок не ниже порога её сводка («проблем нет»)
+    # спорила бы с gate.
+    contradicts = open_threads is not None and not any(
+        severity_at_least(f.severity, open_threads[1]) for f in findings
+    )
     summary = (None if contradicts else result.summary) or _default_summary(
         findings, open_threads=open_threads is not None
     )
