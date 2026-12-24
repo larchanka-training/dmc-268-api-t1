@@ -11,6 +11,7 @@ GitHub переносит тред на новую строку (`FakeGitHub.mov
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -32,6 +33,7 @@ from ..fakes.github_api import (
     PullRequest,
 )
 from ..fakes.llm_gateway import (
+    Scripted,
     ScriptedLlmGateway,
     finding_json,
     review_response,
@@ -290,7 +292,7 @@ def _run_once(stack: Stack, pull: PullRequest, action: str, *findings: dict[str,
     response = deliver(TestClient(stack.api()), pull, action=action)
     assert response.status_code == 202, response.text
     run_id: str = response.json()["id"]
-    script = [review_response(*findings)]
+    script: list[Scripted | LlmResponse[Any] | Exception] = [review_response(*findings)]
     if findings:
         script.append(verification_response(*((f"F{i}", "keep") for i in range(1, len(findings) + 1))))
     llm = ScriptedLlmGateway(script)

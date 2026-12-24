@@ -19,7 +19,8 @@ S = ReviewRunStatus
 _ALLOWED: MappingProxyType[ReviewRunStatus, frozenset[ReviewRunStatus]] = MappingProxyType(
     {
         S.QUEUED: frozenset({S.BUILDING_CONTEXT, S.FAILED, S.CANCELLED}),
-        # `completed` — прогон без денег, без анализа и публикации (`review-billing`).
+        # `completed` без анализа и публикации — прогон без денег (`review-billing`) или с пустой
+        # областью ревью (`incremental-review`).
         S.BUILDING_CONTEXT: frozenset({S.ANALYSING, S.COMPLETED, S.FAILED, S.CANCELLED}),
         S.ANALYSING: frozenset({S.PUBLISHING, S.FAILED, S.CANCELLED}),
         S.PUBLISHING: frozenset({S.COMPLETED, S.FAILED, S.CANCELLED}),

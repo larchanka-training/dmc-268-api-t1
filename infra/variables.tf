@@ -450,7 +450,8 @@ variable "billing_enabled" {
   default     = false
 }
 
-# Инкрементальное ревью (change incremental-review): вытеснение прогонов новым push.
+# Инкрементальное ревью (change incremental-review): только непроверенные изменения и
+# вытеснение прогонов новым push.
 variable "incremental_review_enabled" {
   type        = bool
   description = "Инкрементальное ревью у api и воркера (INCREMENTAL_REVIEW_ENABLED)."
