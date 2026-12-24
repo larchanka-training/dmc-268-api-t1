@@ -2330,6 +2330,55 @@ def test_a_run_cancelled_after_verification_stores_no_findings() -> None:
     run = _stored_run(uow)
     assert (run.status, run.tokens_used) == (ReviewRunStatus.CANCELLED, 42)
     assert (uow.findings.list_for_run(run.id), vcs.publications) == ([], [])
+    stages = [step.stage for step in uow.review_run_steps.list_for_run(run.id)]
+    assert ReviewRunStage.PUBLISHING not in stages
+
+
+def test_a_failed_cancellation_write_fails_the_publishing_step() -> None:
+    """Сбой записи отмены перед публикацией: прогон не бывает `failed` при одних
+    `completed`-шагах (спека `review-pipeline`)."""
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+    update = uow.review_runs.update
+
+    def rejecting_cancel(run: ReviewRun, **kwargs: Any) -> None:
+        if run.status is ReviewRunStatus.CANCELLED:
+            raise RuntimeError("база не приняла отмену")
+        update(run, **kwargs)
+
+    uow.review_runs.update = rejecting_cancel  # type: ignore[method-assign]
+    vcs = _PushDuringDiff(pr_head=JOB.head_sha, comparisons={(FRESH_HEAD, JOB.head_sha): CommitComparison.BEHIND})
+
+    with pytest.raises(RuntimeError):
+        _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.FAILED
+    last = uow.review_run_steps.list_for_run(JOB.review_run_id)[-1]
+    assert (last.stage, last.status, last.error_code) == (
+        ReviewRunStage.PUBLISHING,
+        ReviewRunStepStatus.FAILED,
+        "INTERNAL_ERROR",
+    )
+
+
+def test_a_run_retargeted_and_superseded_at_once_is_an_ordinary_cancellation() -> None:
+    """Прогон уже отменён сменой ветки, а head тоже другой: шага `publishing` нет, ack."""
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+
+    class RetargetAndPush(_PushDuringDiff):
+        def compare_commits(self, *args: Any) -> CommitComparison:
+            uow.review_runs.update(replace(_stored_run(uow), status=ReviewRunStatus.CANCELLED))
+            return super().compare_commits(*args)
+
+    vcs = RetargetAndPush(pr_head=JOB.head_sha, comparisons={(FRESH_HEAD, JOB.head_sha): CommitComparison.BEHIND})
+
+    _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    run = _stored_run(uow)
+    assert (run.status, run.tokens_used) == (ReviewRunStatus.CANCELLED, 42)
+    stages = [step.stage for step in uow.review_run_steps.list_for_run(run.id)]
+    assert ReviewRunStage.PUBLISHING not in stages
 
 
 def test_a_run_cancelled_while_its_head_was_compared_is_acknowledged() -> None:

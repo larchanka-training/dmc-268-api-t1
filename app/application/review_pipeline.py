@@ -598,7 +598,15 @@ def run_review(
             superseded = _superseding_head(job, run, vcs_gateway, _SUPERSEDED_BEFORE_PUBLISHING)
             if superseded:
                 # Уже отменённый прогон переход не примет - его разберёт общий обработчик ниже.
-                _transition(uow, run, ReviewRunStatus.CANCELLED, now())
+                try:
+                    _transition(uow, run, ReviewRunStatus.CANCELLED, now())
+                except Exception:
+                    # Открытого шага здесь нет, а прогон не бывает `failed` при одних
+                    # `completed`-шагах: сбой записи падает в `publishing`. Уже отменённый
+                    # прогон - не сбой, шаг ему не открывается.
+                    if not _was_cancelled(uow, run.id):
+                        steps.start(ReviewRunStage.PUBLISHING)
+                    raise
             if superseded or _was_cancelled(uow, run.id):
                 _discard_cancelled(uow, run.id, steps, meter.total, last_status=run.status, now=now)
                 if superseded:
