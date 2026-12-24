@@ -67,6 +67,8 @@ def format_summary_comment(
         lines.extend(f"- {item}" for item in positives)
         lines.append("")
     lines.append(f"**Объём доработки:** {effort}")
+    # Выше - текст модели, ниже - то, что строит код.
+    model_text, lines = "\n".join(lines), []
     if open_threads is not None:
         count, threshold = open_threads
         notice = (
@@ -80,7 +82,12 @@ def format_summary_comment(
     files = _file_lines(coverage)
     if files:
         lines.extend(["", *files])
-    return "\n".join(lines)
+    built = "".join(f"\n{line}" for line in lines)
+    # Длину ответа модели ограничивают только токены: не помещается - режется он, с конца.
+    room = _MAX_COMMENT_CHARS - len(built)
+    if len(model_text) > room:
+        model_text = model_text[: room - 1] + "…"
+    return model_text + built
 
 
 _RISK_SEVERITIES = (FindingSeverity.CRITICAL, FindingSeverity.HIGH)
@@ -90,6 +97,8 @@ _RISK_SEVERITIES = (FindingSeverity.CRITICAL, FindingSeverity.HIGH)
 # 5 групп × 50 путей × ~210 символов — около 52 500.
 _MAX_PATHS_PER_GROUP = 50
 _MAX_PATH_CHARS = 200
+# Запас до 65 536 - под маркер прогона, который дописывает адаптер.
+_MAX_COMMENT_CHARS = 65_000
 
 
 def _risk_lines(findings: tuple[Finding, ...]) -> list[str]:

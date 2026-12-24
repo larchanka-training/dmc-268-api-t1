@@ -128,6 +128,24 @@ def test_hostile_long_paths_keep_the_comment_under_the_github_limit() -> None:
         assert len(body) < 65_536, repr(char)
 
 
+def test_a_long_model_text_is_cut_to_keep_the_comment_under_the_github_limit() -> None:
+    """Пять полных групп путей, риски и открытые треды уже занимают ~52 тысячи символов; длину
+    ответа модели ограничивают только токены. Режется текст модели, а не то, что строит код."""
+    paths = tuple(f"{n:03}/" + "p" * 400 for n in range(60))
+    coverage = ReviewCoverage(paths, paths, paths, paths, paths)
+    findings = tuple(finding(c, s) for c in FindingCategory for s in FindingSeverity)
+
+    body = format_summary_comment(
+        "п" * 40_000, ("х" * 30_000,), "э" * 20_000,
+        findings=findings, coverage=coverage, open_threads=(10**6, FindingSeverity.CRITICAL),
+    )
+
+    # Запас под маркер прогона, который дописывает адаптер.
+    assert len(body) <= 65_536 - 200
+    assert body.startswith("п" * 1_000) and "…\n\n**Открытые замечания:**" in body
+    assert "**Риски**" in body and body.endswith("</details>")
+
+
 def test_file_without_hunks_is_not_listed() -> None:
     coverage = review_coverage((ParsedFile(file_path="new_name.py", old_path="old_name.py"),), shown=(), max_file_bytes=262_144)
     assert coverage == ReviewCoverage((), (), (), ())
