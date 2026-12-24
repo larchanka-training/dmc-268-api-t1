@@ -64,7 +64,7 @@ from app.domain.enums import (
     TriggerSource,
 )
 from app.domain.lifecycle import advance
-from app.domain.vcs_errors import VcsError
+from app.domain.vcs_errors import VcsError, VcsTransientError
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +102,8 @@ class RunStart:
     откатился и нашёл активный прогон победителя. `success` — прогон записан, задача поставлена.
     `failure` — только у прогона с `trigger = webhook` (приём вебхука и перезапуск очисткой):
     head не удалось заблокировать (смена целевой ветки или повтор на head, где последний
-    прогон `failed` или `cancelled`), прогон переведён в `failed`.
+    прогон `failed` или `cancelled`), прогон переведён в `failed`. `transient` — только у
+    `failure`: сбой GitHub временный (`VcsTransientError`), а не стойкий отказ вроде 403 или 422.
     Кроме `failure`, заполнены `run`, `merge_request` и `repository` —
     из них HTTP-слой собирает проекцию `ReviewJob`.
     """
@@ -111,6 +112,7 @@ class RunStart:
     run: ReviewRun | None = None
     merge_request: MergeRequest | None = None
     repository: Repository | None = None
+    transient: bool = False
 
 
 def start_review_run(
@@ -274,7 +276,7 @@ def start_review_run(
                 exc_info=True,
             )
             _fail_unenqueued(uow, run.id, exc, now(), run_outcome)
-            return RunStart(kind="failure")
+            return RunStart(kind="failure", transient=isinstance(exc, VcsTransientError))
 
     # Задача — после коммита: воркер #36 ожидает, что прогон уже виден в базе,
     # и сообщение без строки кладёт в DLQ. `id` — идентификатор сообщения,

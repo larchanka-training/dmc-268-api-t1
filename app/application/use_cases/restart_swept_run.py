@@ -173,12 +173,18 @@ def _restart(
         run_outcome=run_outcome,
     )
     extra = {"review_run_id": str(run.id)}
-    if start.kind == "failure":
+    if start.kind == "failure" and start.transient:
         logger.warning(
-            "выметенный прогон не перезапущен: head не заблокирован, до конца прохода к GitHub не ходим",
+            "выметенный прогон не перезапущен: head не заблокирован, GitHub недоступен, "
+            "до конца прохода к нему не ходим",
             extra=extra,
         )
         return RestartOutcome.GITHUB_DOWN
+    if start.kind == "failure":
+        # Стойкий отказ (403, 422) касается этого репозитория: остальным прогонам GitHub ответит.
+        logger.warning(
+            "выметенный прогон не перезапущен: GitHub отклонил блокировку head", extra=extra
+        )
     if start.kind == "success":
         logger.info("выметенный прогон перезапущен", extra=extra)
     return RestartOutcome.CONTINUE

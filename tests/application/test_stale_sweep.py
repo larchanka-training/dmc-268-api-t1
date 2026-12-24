@@ -798,14 +798,16 @@ def test_github_down_on_the_gate_leaves_the_pass_without_restarts() -> None:
     assert case.installations.calls == ["repository_installation_id"]
 
 
-def test_a_refused_head_lock_stops_github_for_the_rest_of_the_pass(caplog: pytest.LogCaptureFixture) -> None:
-    """`failure` очистки GitHub принял, а `in_progress` перезапуска — нет."""
+def test_github_down_on_the_head_lock_stops_github_for_the_rest_of_the_pass(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`failure` очистки GitHub принял, а на `in_progress` перезапуска временно отказал."""
     case = _Restart(runs=2)
 
-    def refuse_checks() -> None:
-        case.vcs.check_error = VcsError("422")
+    def github_goes_down() -> None:
+        case.vcs.check_error = VcsTransientError("вторичный лимит")
 
-    case.vcs.during_first_check = refuse_checks
+    case.vcs.during_first_check = github_goes_down
 
     assert case.sweep() == 2
 
@@ -815,6 +817,29 @@ def test_a_refused_head_lock_stops_github_for_the_rest_of_the_pass(caplog: pytes
     assert case.metadata_calls == [7]
     assert case.installations.calls == ["repository_installation_id"]
     assert case.outcome.statuses == ["failed"] * 3
+    assert _logged_runs(caplog) == [str(FIRST)]
+
+
+def test_a_refused_head_lock_does_not_stop_the_pass(caplog: pytest.LogCaptureFixture) -> None:
+    """Стойкий отказ (403 без права на checks) — дело одного репозитория: прогон другого
+    получает gate и перезапуск."""
+    case = _Restart(runs=2)
+    other = replace(case.repository, id=UUID(int=8), provider_id="other", full_name="acme/other")
+    case.uow.repositories.add(other)
+    second = case.uow.merge_requests.get(UUID(int=98))
+    assert second is not None
+    case.uow.merge_requests.update(replace(second, repository_id=other.id))
+    case.vcs.check_errors[case.repository.full_name] = VcsError("403")
+
+    assert case.sweep() == 2
+
+    refused, restarted = case.restarts()
+    assert (refused.merge_request_id, refused.status) == (UUID(int=99), ReviewRunStatus.FAILED)
+    assert (restarted.merge_request_id, restarted.status) == (UUID(int=98), ReviewRunStatus.QUEUED)
+    assert [(job.repository_full_name, job.review_run_id) for job in case.queue.jobs] == [
+        (other.full_name, restarted.id)
+    ]
+    assert case.conclusions == [FAILED_CHECK, IN_PROGRESS_CHECK]
     assert _logged_runs(caplog) == [str(FIRST)]
 
 
