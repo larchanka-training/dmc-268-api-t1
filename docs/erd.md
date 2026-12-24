@@ -7,7 +7,8 @@
 `0007_add_review_run_steps.py`, индекс `review_runs (updated_at, id)` под курсор
 общего потока событий — `0008_add_review_runs_updated_at_index.py`, токен пользователя у
 провайдера при сессии — `0009_add_provider_tokens.py`, баланс аккаунта (зачисления,
-плательщик репозитория и прогона, резерв) — `0020_add_account_balance.py`; отдельный тест следит, чтобы таблицы
+плательщик репозитория и прогона, резерв) — `0020_add_account_balance.py`, журнал проверенных hunk'ов —
+`0024_add_reviewed_hunks.py`; отдельный тест следит, чтобы таблицы
 на этой диаграмме и модели не расходились.
 
 `ReviewRun` в тикете называется `ReviewJob`. Имя поменяли, потому что «job»
@@ -22,6 +23,8 @@ erDiagram
     review_runs ||--o{ context_payloads : "получил на вход"
     review_runs ||--o{ findings : "выдал"
     review_runs ||--o{ published_comments : "опубликовал"
+    merge_requests ||--o{ reviewed_hunks : "копит проверенное"
+    review_runs ||--o{ reviewed_hunks : "проверил"
     findings ||--o| published_comments : "стало"
     findings |o--o{ findings : "покрывает повтор"
     users ||--o{ sessions : "вошёл в"
@@ -140,6 +143,17 @@ erDiagram
         int feedback_positive "счётчик 👍"
         int feedback_negative "счётчик 👎"
         timestamptz published_at
+        uuid id PK
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    reviewed_hunks {
+        uuid merge_request_id FK
+        text path "путь файла в PR diff"
+        text hunk_digest "SHA-256 строк hunk'а без заголовка @@"
+        text config_digest "SHA-256 промптов, правил, схемы пакета и цепочки моделей"
+        recheck_reason recheck_reason "rules_unavailable, rules_budget, finding, rejected; NULL — hunk покрыт"
+        uuid review_run_id FK "прогон, проверивший hunk последним"
         uuid id PK
         timestamptz created_at
         timestamptz updated_at
@@ -298,6 +312,13 @@ Check-ограничение держит `body` и `body_expired_at` вмест
 merge gate. `feedback_positive` / `feedback_negative` — оценки
 комментария пользователями.
 
+**`reviewed_hunks`**: журнал hunk'ов, которые модель уже проверила (change
+`incremental-review`). Запись с пустым `recheck_reason` исключает такой же hunk из области
+следующего прогона при той же конфигурации; с причиной — hunk уходит модели снова. Повторная
+проверка обновляет причину и прогон той же записи. Пишет и удаляет записи только прогон
+`completed`: у файла с исчезнувшим hunk'ом — все записи при текущем `config_digest`, у файла,
+которого больше нет в PR diff, — все записи при любом.
+
 **`users`**: пользователь кабинета, одна строка на учётную запись у провайдера
 входа. Логин, имя и аватар перезаписываются при каждом входе. Токен провайдера
 хранится не здесь, а при сессии (`provider_tokens`): ревью работает через GitHub App,
@@ -332,6 +353,7 @@ refresh под блокировкой `SELECT … FOR UPDATE`; удаляетс�
 | Репозиторий хранится одной строкой на хостинг | `UNIQUE (provider, provider_id)`. Один и тот же `full_name` на двух хостингах даёт две строки. |
 | Номер запроса на изменения уникален в пределах репозитория | `UNIQUE (repository_id, number)` |
 | Не больше одного незавершённого прогона на коммит | Частичный `UNIQUE (merge_request_id, head_sha) WHERE status NOT IN ('cancelled','completed','failed')`. Завершённый прогон не мешает повторному ревью. |
+| Проверенный hunk записан один раз | `UNIQUE (merge_request_id, path, hunk_digest, config_digest)` (`uq_reviewed_hunks_key`): повторная проверка обновляет запись, другая конфигурация даёт свою. |
 | Чанки контекста сохраняют порядок | `UNIQUE (review_run_id, chunk_index)` |
 | Замечание не может повториться в одном прогоне | `UNIQUE NULLS NOT DISTINCT (review_run_id, file_path, side, old_line, new_line, category)`. Привязка заполняет только номер строки своей стороны, поэтому в ключе есть оба номера, а NULL считаются равными. Без любой из этих двух частей ограничение никогда не сработает на старой стороне, где `new_line` всегда NULL. |
 | Ссылка на правило заполнена целиком или пуста целиком | `ck_findings_rule_ref`: `rule_name`, `rule_check`, `rule_check_text` все `NULL` либо все заполнены и `rule_check >= 1`. Префикс атрибуции строится из всех трёх частей. |

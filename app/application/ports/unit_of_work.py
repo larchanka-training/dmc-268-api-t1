@@ -21,6 +21,7 @@ from app.application.ports.repositories import (
     ProviderTokenRepo,
     PublishedCommentRepo,
     RepositoryRepo,
+    ReviewedHunkRepo,
     ReviewRunRepo,
     ReviewRunStepRepo,
     SessionRepo,
@@ -46,6 +47,7 @@ class UnitOfWork(Protocol):
     review_run_steps: ReviewRunStepRepo
     context_payloads: ContextPayloadRepo
     findings: FindingRepo
+    reviewed_hunks: ReviewedHunkRepo
     published_comments: PublishedCommentRepo
     users: UserRepo
     sessions: SessionRepo

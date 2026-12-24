@@ -46,6 +46,7 @@ from app.domain.enums import (
     FindingSeverity,
     MergeRequestState,
     Provider,
+    RecheckReason,
     ReviewRunStage,
     ReviewRunStatus,
     ReviewRunStepStatus,
@@ -407,6 +408,30 @@ class FindingRow(Base, UuidPrimaryKeyMixin, TimestampMixin):
     # комментария у находки тогда нет.
     covered_by_finding_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("findings.id", ondelete="RESTRICT")
+    )
+
+
+class ReviewedHunkRow(Base, UuidPrimaryKeyMixin, TimestampMixin):
+    """Проверенный моделью hunk запроса на изменение (change `incremental-review`)."""
+
+    __tablename__ = "reviewed_hunks"
+    __table_args__ = (
+        UniqueConstraint(
+            "merge_request_id", "path", "hunk_digest", "config_digest", name="uq_reviewed_hunks_key"
+        ),
+    )
+
+    merge_request_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("merge_requests.id", ondelete="RESTRICT"), nullable=False
+    )
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    # SHA-256 в hex.
+    hunk_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    config_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    # NULL — hunk покрыт и из области ревью исключается.
+    recheck_reason: Mapped[RecheckReason | None] = mapped_column(_enum(RecheckReason, "recheck_reason"))
+    review_run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("review_runs.id", ondelete="RESTRICT"), nullable=False
     )
 
 

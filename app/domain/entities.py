@@ -25,6 +25,7 @@ from app.domain.enums import (
     MergeRequestState,
     PromptRole,
     Provider,
+    RecheckReason,
     ReviewRunStage,
     ReviewRunStatus,
     ReviewRunStepStatus,
@@ -355,6 +356,25 @@ class BotThread:
     root_published_comment_id: UUID
     resolved: bool
     resolved_by_bot: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedHunk:
+    """Запись журнала проверенных hunk'ов запроса на изменение (`incremental-review`).
+
+    Ключ в пределах запроса на изменение — путь, дайджест hunk'а и дайджест конфигурации.
+    `recheck_reason` пусто — hunk покрыт и модели повторно не уходит.
+    """
+
+    id: UUID
+    merge_request_id: UUID
+    path: str
+    hunk_digest: str
+    config_digest: str
+    review_run_id: UUID
+    recheck_reason: RecheckReason | None
+    created_at: datetime
+    updated_at: datetime
 
 
 @dataclass(frozen=True, slots=True)

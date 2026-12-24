@@ -28,6 +28,7 @@ TABLES = [
     "sessions",
     "provider_tokens",
     "balance_credits",
+    "reviewed_hunks",
 ]
 
 
@@ -93,6 +94,7 @@ def test_children_restrict_deletion_of_their_parent() -> None:
         "context_payloads",
         "findings",
         "published_comments",
+        "reviewed_hunks",
     ):
         statement = ddl(table)
         assert "ON DELETE RESTRICT" in statement

@@ -13,6 +13,7 @@ from app.domain.entities import (
     MergeRequest,
     PublishedComment,
     Repository,
+    ReviewedHunk,
     ReviewRun,
     ReviewRunStep,
     RuleRef,
@@ -27,6 +28,7 @@ from app.infrastructure.db.models import (
     MergeRequestRow,
     PublishedCommentRow,
     RepositoryRow,
+    ReviewedHunkRow,
     ReviewRunRow,
     ReviewRunStepRow,
     SessionRow,
@@ -189,6 +191,20 @@ def _rule_ref(row: FindingRow) -> RuleRef | None:
     if row.rule_name is None or row.rule_check is None or row.rule_check_text is None:
         return None
     return RuleRef(name=row.rule_name, check=row.rule_check, check_text=row.rule_check_text)
+
+
+def reviewed_hunk_to_domain(row: ReviewedHunkRow) -> ReviewedHunk:
+    return ReviewedHunk(
+        id=row.id,
+        merge_request_id=row.merge_request_id,
+        path=row.path,
+        hunk_digest=row.hunk_digest,
+        config_digest=row.config_digest,
+        review_run_id=row.review_run_id,
+        recheck_reason=row.recheck_reason,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
 
 
 def published_comment_to_domain(row: PublishedCommentRow) -> PublishedComment:

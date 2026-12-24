@@ -6,7 +6,7 @@
 тест на реальной базе видели одно и то же поведение.
 """
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
@@ -33,6 +33,7 @@ from app.domain.entities import (
     PublishedComment,
     Repository,
     RepositorySettings,
+    ReviewedHunk,
     ReviewRun,
     ReviewRunListEntry,
     ReviewRunStep,
@@ -532,6 +533,53 @@ class FakeFindingRepo:
         raise LookupError(f"finding {finding_id} is not stored")
 
 
+class FakeReviewedHunkRepo:
+    def __init__(self) -> None:
+        self._by_key: dict[tuple[UUID, str, str, str], ReviewedHunk] = {}
+
+    def snapshot(self) -> dict[tuple[UUID, str, str, str], ReviewedHunk]:
+        return dict(self._by_key)
+
+    def restore(self, state: dict[tuple[UUID, str, str, str], ReviewedHunk]) -> None:
+        self._by_key = dict(state)
+
+    def list_for_config(self, merge_request_id: UUID, config_digest: str) -> list[ReviewedHunk]:
+        return sorted(
+            (
+                e
+                for e in self._by_key.values()
+                if e.merge_request_id == merge_request_id and e.config_digest == config_digest
+            ),
+            key=lambda e: (e.path, e.hunk_digest),
+        )
+
+    def upsert_many(self, entries: Sequence[ReviewedHunk]) -> None:
+        for entry in entries:
+            key = (entry.merge_request_id, entry.path, entry.hunk_digest, entry.config_digest)
+            stored = self._by_key.get(key)
+            if stored is not None:
+                entry = replace(
+                    stored,
+                    recheck_reason=entry.recheck_reason,
+                    review_run_id=entry.review_run_id,
+                    updated_at=entry.updated_at,
+                )
+            self._by_key[key] = entry
+
+    def delete_files(self, merge_request_id: UUID, config_digest: str, paths: Collection[str]) -> None:
+        self._delete(
+            lambda e: e.merge_request_id == merge_request_id
+            and e.config_digest == config_digest
+            and e.path in paths
+        )
+
+    def delete_other_files(self, merge_request_id: UUID, keep_paths: Collection[str]) -> None:
+        self._delete(lambda e: e.merge_request_id == merge_request_id and e.path not in keep_paths)
+
+    def _delete(self, matches: Callable[[ReviewedHunk], bool]) -> None:
+        self._by_key = {key: e for key, e in self._by_key.items() if not matches(e)}
+
+
 class FakePublishedCommentRepo:
     def __init__(self, review_runs: FakeReviewRunRepo) -> None:
         self._items: list[PublishedComment] = []
@@ -816,6 +864,7 @@ class FakeUnitOfWork(UnitOfWork):
         self.context_payloads: FakeContextPayloadRepo = self._fakes.context_payloads
         self.findings: FakeFindingRepo = self._fakes.findings
         self.published_comments: FakePublishedCommentRepo = self._fakes.published_comments
+        self.reviewed_hunks: FakeReviewedHunkRepo = self._fakes.reviewed_hunks
         self.published_comments.bind_findings(self.findings)
         self.review_runs.bind_published(self.published_comments)
         self.users: FakeUserRepo = self._fakes.users
@@ -879,6 +928,7 @@ class _Fakes:
         self.findings = FakeFindingRepo(self.review_runs)
         self.review_runs.bind(self.merge_requests, self.repositories, self.findings)
         self.published_comments = FakePublishedCommentRepo(self.review_runs)
+        self.reviewed_hunks = FakeReviewedHunkRepo()
         self.users = FakeUserRepo()
         self.sessions = FakeSessionRepo()
         self.provider_tokens = FakeProviderTokenRepo(self.sessions)
@@ -893,6 +943,7 @@ class _Fakes:
             self.context_payloads,
             self.findings,
             self.published_comments,
+            self.reviewed_hunks,
             self.users,
             self.sessions,
             self.provider_tokens,
