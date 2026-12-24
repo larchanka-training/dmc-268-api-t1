@@ -82,11 +82,13 @@ def make_client(
     outcome: RecordingRunOutcome | None = None,
     secret: str = SECRET,
     registered: bool = True,
+    incremental: bool = False,
 ) -> tuple[TestClient, StubContainer]:
     settings = Settings(
         database_url="postgresql+psycopg://test:test@localhost/test",
         rabbitmq_url="amqp://guest:guest@localhost//",
         github_webhook_secret=secret,
+        incremental_review_enabled=incremental,
     )
     uow = uow if uow is not None else FakeUow()
     if registered:
@@ -437,3 +439,19 @@ def test_thread_event_with_vcs_failure_is_502_scm_unavailable() -> None:
     assert response.status_code == 502
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["code"] == "SCM_UNAVAILABLE"
+
+
+@pytest.mark.parametrize(("incremental", "status"), [(True, 502), (False, 202)])
+def test_the_incremental_review_flag_reaches_the_intake(incremental: bool, status: int) -> None:
+    """Метаданные отстают от `synchronize` (D9): с флагом — 502 для повтора, без него — приём."""
+    client, container = make_client(incremental=incremental)
+    body = json.dumps(webhook_payload("synchronize")).encode()
+
+    response = client.post(
+        "/api/v1/webhooks/github",
+        content=body,
+        headers={SIGNATURE_HEADER: sign(body), EVENT_HEADER: "pull_request"},
+    )
+
+    assert response.status_code == status, response.text
+    assert len(container.queue.jobs) == (0 if incremental else 1)

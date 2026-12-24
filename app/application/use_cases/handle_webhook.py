@@ -23,7 +23,10 @@
 коммит не упал и не отменён. Таблицы ключей `X-GitHub-Delivery` нет: повтор после
 нашего сбоя постановки приходит с тем же ключом и был бы отброшен, а так `failed`
 прогон (компенсация в `start_review_run`) повтор не блокирует. Смена целевой ветки
-(`edited` с другой веткой, чем записана у PR, #222) даёт новый прогон.
+(`edited` с другой веткой, чем записана у PR, #222) даёт новый прогон. При
+`INCREMENTAL_REVIEW_ENABLED` доставка push, чей head разошёлся со свежими метаданными,
+прогона не создаёт (`_stale_delivery`); прогоны прежних head приём не отменяет — это дело
+воркера (D8 `incremental-review`).
 
 Гонка параллельных доставок разбирается в `start_review_run`; вебхуку от неё остаются
 исходы: `conflict` — 202 с проекцией победителя, второй отказ индекса — 5xx, и доставку
@@ -74,6 +77,9 @@ from app.domain.webhook import extract_github_event, is_trusted_pull_request
 
 logger = logging.getLogger(__name__)
 
+# Действия, чей head задаёт сам push: только они бывают устаревшими (D9).
+PUSH_ACTIONS = frozenset({"opened", "synchronize"})
+
 
 @dataclass(frozen=True, slots=True)
 class WebhookOutcome:
@@ -84,8 +90,10 @@ class WebhookOutcome:
     авторевью, целевая ветка вне `branch_filter`): прогона и задачи нет. У выключенного
     репозитория, при выключенном авторевью и вне фильтра при этом уходит VCS-вызов: check run
     паузы на head («Ревью выключено в сервисе», «Авторевью выключено в настройках» или «Ветка
-    не в фильтре ревью»); вне фильтра запись PR ещё и обновляется. `failure` —
-    VCS недоступен: прогон не создан, задачи нет. `duplicate` — на этот
+    не в фильтре ревью»); вне фильтра запись PR ещё и обновляется. `ignored` — ещё и устаревшая
+    доставка коммита, на котором прогон уже есть (D9 `incremental-review`). `failure` —
+    VCS недоступен или метаданные не совпали с доставкой, а прогона на коммите нет: прогон не
+    создан, задачи нет. `duplicate` — на этот
     коммит уже есть активный или завершённый не-failed прогон по вебхуку,
     найденный до вставки и до обновления merge_request. `conflict` — гонку отклонил уникальный индекс, проигравший
     откатился и нашёл записи победителя. Оба исхода находят существующий
@@ -120,6 +128,8 @@ def handle_webhook_event(
     `run_outcome` пишет терминальный переход компенсации `_fail_unenqueued`
     в счётчик прогонов: без записи алерт по доле упавших слеп при падении
     брокера — пайплайн и выметатель этот переход не делают.
+    `incremental_review_enabled` — `INCREMENTAL_REVIEW_ENABLED`: не заводить прогон по
+    устаревшей доставке (`_stale_delivery`).
     """
     event = extract_github_event(payload)
     if event is None:
@@ -168,6 +178,13 @@ def handle_webhook_event(
         )
     except VcsError:
         return WebhookOutcome(kind="failure")
+    # `edited` не проверяется: смену целевой ветки другая доставка не повторит (#222).
+    if (
+        incremental_review_enabled
+        and event.action in PUSH_ACTIONS
+        and event.head_sha != metadata.head_sha
+    ):
+        return _stale_delivery(uow, repository, event)
 
     launch = RunLaunch(
         trigger=TriggerSource.WEBHOOK,
@@ -201,6 +218,22 @@ def handle_webhook_event(
         merge_request=start.merge_request,
         repository=start.repository,
     )
+
+
+def _stale_delivery(uow: UnitOfWork, repository: Repository, event: WebhookEvent) -> WebhookOutcome:
+    """Доставка, чей head разошёлся со свежими метаданными (design D9 `incremental-review`).
+
+    Прогон на коммите уже есть, в любом статусе, — это запоздавший повтор вытесненного коммита.
+    Прогона нет — возможно, `GET pulls/{n}` отстаёт от push, и `ignored` потерял бы свежий
+    коммит: сбой даёт 502, и проход повтора (#149) сверит head ещё раз.
+    """
+    with uow as work:
+        known = _latest_run_on_head(work, repository, event) is not None
+    logger.info(
+        "head доставки не совпал со свежим head PR",
+        extra={"pr_number": event.pr_number, "head_sha": event.head_sha, "has_run": known},
+    )
+    return WebhookOutcome(kind="ignored" if known else "failure")
 
 
 def _latest_run_on_head(
