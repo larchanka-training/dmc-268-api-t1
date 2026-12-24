@@ -1133,3 +1133,25 @@ def test_compare_commits_refuses_an_unexpected_body(rsa_key_pair: RsaKeyPair, re
 
     with pytest.raises(VcsError):
         gateway.compare_commits("owner/repo", "b" * 40, "a" * 40, INSTALLATION_ID)
+
+
+def test_a_failed_head_check_is_not_counted_by_the_breaker(rsa_key_pair: RsaKeyPair) -> None:
+    """Сверка head переживает сбой и не должна закрыть обязательные запросы после неё; ответ
+    GitHub при этом считается как обычно."""
+    client = httpx.Client(
+        base_url="https://api.github.com",
+        transport=httpx.MockTransport(responding([500], httpx.Response(200, json={}), [])),
+    )
+    auth = GitHubAppAuth(APP_ID, rsa_key_pair.private_pem, client)
+    breaker = CircuitBreaker("github", BreakerPolicy(1, 60.0, 60.0), clock=lambda: 0.0)
+    gateway = GitHubVcsGateway(auth, client, sleep=lambda _: None, breaker=breaker)
+
+    with pytest.raises(VcsOutageError):
+        gateway.compare_commits("owner/repo", "b" * 40, "a" * 40, INSTALLATION_ID)
+    with pytest.raises(VcsOutageError):
+        gateway.fetch_pr_metadata("owner/repo", 6, INSTALLATION_ID, best_effort=True)
+
+    assert breaker.retry_after() is None
+    with pytest.raises(VcsOutageError):
+        gateway.fetch_pr_metadata("owner/repo", 6, INSTALLATION_ID)
+    assert breaker.retry_after() is not None

@@ -78,7 +78,7 @@ class RecordingVcsGateway:
         return self.diff
 
     def fetch_pr_metadata(
-        self, repo_full_name: str, pr_number: int, installation_id: int
+        self, repo_full_name: str, pr_number: int, installation_id: int, *, best_effort: bool = False
     ) -> PRMetadata:
         if self.metadata_error is not None:
             raise self.metadata_error

@@ -456,7 +456,9 @@ class _RacingVcs(FakeVcs):
 
     during_metadata: Callable[[], None] | None = None
 
-    def fetch_pr_metadata(self, repo_full_name: str, pr_number: int, installation_id: int) -> PRMetadata:
+    def fetch_pr_metadata(
+        self, repo_full_name: str, pr_number: int, installation_id: int, *, best_effort: bool = False
+    ) -> PRMetadata:
         if self.during_metadata is not None:
             hook, self.during_metadata = self.during_metadata, None
             hook()

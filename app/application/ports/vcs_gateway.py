@@ -47,9 +47,13 @@ class VcsGateway(Protocol):
         ...
 
     def fetch_pr_metadata(
-        self, repo_full_name: str, pr_number: int, installation_id: int
+        self, repo_full_name: str, pr_number: int, installation_id: int, *, best_effort: bool = False
     ) -> PRMetadata:
-        """Свежие метаданные; базовый коммит берётся только отсюда."""
+        """Свежие метаданные; базовый коммит берётся только отсюда.
+
+        `best_effort` — вызывающий переживает сбой: отказ не идёт в счёт breaker'а, чтобы
+        необязательный запрос не разомкнул его перед обязательным.
+        """
         ...
 
     def compare_commits(
@@ -59,7 +63,8 @@ class VcsGateway(Protocol):
 
         `BEHIND` — `head_sha` предок `base_sha`, `AHEAD` — наоборот, `DIVERGED` — истории
         разошлись (force-push). Коммита нет — `VcsNotFoundError`; прочие сбои и
-        непонятный ответ — `VcsError`.
+        непонятный ответ — `VcsError`. Сравнение необязательно для ревью: отказ не идёт в
+        счёт breaker'а.
         """
         ...
 
