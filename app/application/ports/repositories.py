@@ -94,6 +94,11 @@ class RepositoryRepo(Protocol):
 class MergeRequestRepo(Protocol):
     def get(self, merge_request_id: UUID) -> MergeRequest | None: ...
 
+    def lock(self, merge_request_id: UUID) -> None:
+        """Заблокировать запрос на изменение до конца транзакции: прогоны одного PR пишут
+        журнал по очереди."""
+        ...
+
     def find_by_number(self, repository_id: UUID, number: int) -> MergeRequest | None: ...
 
     def list_for_repository(

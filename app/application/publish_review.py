@@ -24,7 +24,7 @@ from app.domain.entities import (
     ReviewJob,
     ReviewRun,
 )
-from app.domain.enums import CommentKind, ReviewRunStatus
+from app.domain.enums import CommentKind, ReviewRunStatus, severity_at_least
 from app.domain.review_comment import (
     format_inline_finding_comment,
     format_summary_comment,
@@ -36,7 +36,13 @@ from app.domain.vcs_errors import VcsError
 logger = logging.getLogger(__name__)
 
 
-def _default_summary(findings: tuple[Finding, ...]) -> LlmReviewSummary:
+def _default_summary(findings: tuple[Finding, ...], *, open_threads: bool = False) -> LlmReviewSummary:
+    if not findings and open_threads:
+        return LlmReviewSummary(
+            problem="В новых изменениях замечаний нет.",
+            positives=(),
+            effort="зависит от открытых замечаний",
+        )
     if not findings:
         return LlmReviewSummary(
             problem="Критичных проблем в диффе не обнаружено.",
@@ -71,8 +77,13 @@ def publish_review(
     vcs: VcsGateway,
     now: datetime,
     new_id: Callable[[], UUID],
-) -> None:
+    incremental_review_enabled: bool = False,
+) -> frozenset[UUID]:
     """Опубликовать находки и merge gate для одного прогона.
+
+    Возвращает находки, подавленные тредом, закрытым человеком: журнал не держит из-за них
+    hunk на перепроверке. С `incremental_review_enabled` сводка называет открытые треды не
+    ниже порога: модель их не видит, а неизменённый код прогон не проверял.
 
     Находка, о которой уже говорит тред бота с прошлого прогона, своего
     комментария не получает (`thread_coverage`), а связывается с находкой
@@ -85,6 +96,7 @@ def publish_review(
         findings = tuple(uow.findings.list_for_run(run.id))
         threads = tuple(uow.published_comments.list_threads_for_merge_request(run.merge_request_id))
         merge_request = uow.merge_requests.get(run.merge_request_id)
+        repository = uow.repositories.get(merge_request.repository_id) if merge_request else None
     if merge_request is None:
         raise LookupError(f"merge request {run.merge_request_id} not found")
 
@@ -96,9 +108,21 @@ def publish_review(
             covered[finding.id] = thread_cover.covered_by
     to_publish = tuple(f for f in findings if f.id not in covered)
 
-    summary = result.summary or _default_summary(findings)
+    open_threads = None
+    if incremental_review_enabled and repository is not None:
+        blocking = [
+            t for t in threads if not t.resolved and severity_at_least(t.finding.severity, repository.min_severity)
+        ]
+        if blocking:
+            open_threads = (len(blocking), repository.min_severity)
+    summary = result.summary or _default_summary(findings, open_threads=open_threads is not None)
     summary_body = format_summary_comment(
-        summary.problem, summary.positives, summary.effort, findings=findings, coverage=coverage
+        summary.problem,
+        summary.positives,
+        summary.effort,
+        findings=findings,
+        coverage=coverage,
+        open_threads=open_threads,
     )
 
     inline_drafts = _inline_drafts(to_publish)
@@ -151,6 +175,27 @@ def publish_review(
             job.head_sha,
             exc_info=True,
         )
+    # Открытым такой тред не бывает, а outdated ни с чем не совпадает (`thread_coverage`).
+    return frozenset(
+        finding_id for finding_id, thread in covered.items() if thread.resolved and not thread.resolved_by_bot
+    )
+
+
+def refresh_threads(
+    job: ReviewJob,
+    run: ReviewRun,
+    *,
+    uow: UnitOfWork,
+    vcs: VcsGateway,
+    now: datetime,
+    new_id: Callable[[], UUID],
+) -> None:
+    """Прогон без ревью (пустая область): подобрать ревью упавших прогонов и сверить закрытие
+    тредов, чтобы merge gate считался по тому, что на хостинге. Best-effort, как при публикации."""
+    _adopt_orphaned_reviews(job, run, uow=uow, vcs=vcs, now=now, new_id=new_id)
+    with uow:
+        threads = tuple(uow.published_comments.list_threads_for_merge_request(run.merge_request_id))
+    _sync_threads_with_host(job, run, threads, uow=uow, vcs=vcs, now=now)
 
 
 def _inline_drafts(findings: tuple[Finding, ...]) -> tuple[InlineCommentDraft, ...]:

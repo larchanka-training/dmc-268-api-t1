@@ -236,6 +236,14 @@ class SqlAlchemyMergeRequestRepo:
         row = self._session.get(MergeRequestRow, merge_request_id)
         return m.merge_request_to_domain(row) if row else None
 
+    def lock(self, merge_request_id: UUID) -> None:
+        # `FOR NO KEY UPDATE`: вставки, ссылающиеся на строку внешним ключом, не ждут.
+        self._session.execute(
+            select(MergeRequestRow.id)
+            .where(MergeRequestRow.id == merge_request_id)
+            .with_for_update(key_share=True)
+        )
+
     def find_by_number(self, repository_id: UUID, number: int) -> MergeRequest | None:
         row = self._session.scalars(
             select(MergeRequestRow).where(

@@ -69,11 +69,11 @@ def format_summary_comment(
     lines.append(f"**Объём доработки:** {effort}")
     if open_threads is not None:
         count, threshold = open_threads
-        lines.extend([
-            "",
+        notice = (
             f"**Открытые замечания:** в этом PR остаются незакрытые треды уровня {threshold.value} и выше: "
-            f"{count} — они блокируют мердж, см. треды PR.",
-        ])
+            f"{count} — они блокируют мердж, см. треды PR."
+        )
+        lines.extend(["", notice])
     risks = _risk_lines(findings)
     if risks:
         lines.extend(["", "**Риски**", *risks])

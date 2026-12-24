@@ -14,7 +14,7 @@ import logging
 import signal
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -427,6 +427,17 @@ def llm_limits(settings: Settings) -> LlmLimits:
     )
 
 
+def model_chain(settings: Settings) -> tuple[str, ...]:
+    """Настроенная цепочка моделей - основная и фоллбэк, а не ответившая: часть дайджеста
+    конфигурации журнала проверенных hunk'ов (`incremental-review`)."""
+    if settings.llm_backend == "ollama":
+        hosted = (f"eurorouter:{settings.eurorouter_model}",) if settings.llm_hosted_fallback else ()
+        return (f"ollama:{settings.ollama_model}", *hosted)
+    if settings.llm_backend == "eurorouter":
+        return (f"eurorouter:{settings.eurorouter_model}",)
+    return (str(settings.llm_backend),)
+
+
 def build_review_handler(
     deps: ReviewHandlerDeps,
     limits: ContextLimits,
@@ -436,13 +447,15 @@ def build_review_handler(
     run_outcome: RunOutcomeRecorder = NO_RUN_OUTCOME,
     billing_enabled: bool = False,
     incremental_review_enabled: bool = False,
+    model_chain: Sequence[str] = (),
     paused_for: Callable[[], float | None] = lambda: None,
 ) -> MessageHandler:
     """Собрать обработчик сообщения: разбор + `run_review`.
 
     `billing_enabled` — проверять баланс плательщика перед вызовом модели (`BILLING_ENABLED`).
 
-    `incremental_review_enabled` — `INCREMENTAL_REVIEW_ENABLED`: сверять head прогона со свежим.
+    `incremental_review_enabled` — `INCREMENTAL_REVIEW_ENABLED`: сверять head прогона со свежим
+    и ревьюить только непроверенные hunk'и; `model_chain` - настроенные модели (`model_chain`).
 
     `run_outcome` — запись исходов прогонов в бизнес-метрики; в проде его
     передаёт composition root (`run_worker`) адаптером телеметрии, общим для
@@ -479,6 +492,7 @@ def build_review_handler(
                     run_outcome=run_outcome,
                     billing_enabled=billing_enabled,
                     incremental_review_enabled=incremental_review_enabled,
+                    model_chain=model_chain,
                     paused_for=paused_for,
                 )
             except ReviewDeferred:
@@ -792,6 +806,7 @@ def run_worker(load_settings: Callable[[], Settings]) -> None:
             run_outcome=run_outcome,
             billing_enabled=settings.billing_enabled,
             incremental_review_enabled=settings.incremental_review_enabled,
+            model_chain=model_chain(settings),
             paused_for=lambda: deferral(breakers.vcs, list(breakers.llm.values())),
         )
     except BaseException:

@@ -181,6 +181,10 @@ class FakeMergeRequestRepo:
     def get(self, merge_request_id: UUID) -> MergeRequest | None:
         return self._by_id.get(merge_request_id)
 
+    def lock(self, merge_request_id: UUID) -> None:
+        # Параллельных транзакций у фейка нет.
+        pass
+
     def find_by_number(self, repository_id: UUID, number: int) -> MergeRequest | None:
         return next(
             (
