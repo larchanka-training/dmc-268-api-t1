@@ -770,14 +770,16 @@ def test_a_hunk_is_covered_only_while_the_reviewed_hunks_of_its_file_stay_intact
 # --- журнал, изменённый другим прогоном, пока этот работал -----------------------------------
 
 
-def _finish_on(journal: _Journal, start: Scope, *, shown: Sequence[Hunk] = ()) -> JournalChanges:
+def _finish_on(
+    journal: _Journal, start: Scope, *, shown: Sequence[Hunk] = (), rejected: Sequence[str] = ()
+) -> JournalChanges:
     """Прогон с областью `start` дошёл до `completed`: изменения считаются на свежих записях."""
     changes = journal_changes(
         with_fresh_entries(start, journal.entries()),
         shown=shown,
         findings=(),
         suppressed_finding_ids=(),
-        rejected_paths=(),
+        rejected_paths=rejected,
         rules_unavailable=False,
         rules_budget_paths=(),
         merge_request_id=MR_ID,
@@ -853,3 +855,36 @@ def test_an_entry_deleted_by_another_run_is_not_restored() -> None:
     _finish_on(journal, start)
 
     assert journal.reasons() == {}
+
+
+@pytest.mark.parametrize("lost", ["deleted", "reverted"])
+def test_a_shown_hunk_is_not_recorded_without_the_neighbours_it_relied_on(lost: str) -> None:
+    """Пока прогон ждал модель, запись `authorize` сняли или у файла появилась запись о hunk'е,
+    которого в его диффе нет: роут, проверенный рядом с ней, не записывается."""
+    authorize, route = _hunks(_diff("a.py", AUTHORIZE, ROUTE))
+    journal = _Journal()
+    journal.complete([authorize])
+    start = journal.scope([authorize, route])
+    assert start.hunks == (route,)
+    if lost == "deleted":
+        journal.repo.delete_files(MR_ID, CONFIG, {"a.py"})
+    else:
+        [other] = _hunks(_diff("a.py", HELPER))
+        journal.complete([authorize, other], run=UUID(int=4))
+
+    changes = _finish_on(journal, start, shown=start.hunks)
+
+    assert changes.reverted_files == {"a.py"}
+    assert journal.reasons() == {}
+
+
+def test_a_stronger_reason_of_another_run_outlives_a_weaker_own_one() -> None:
+    hunks = _hunks(_diff("a.py", AUTHORIZE))
+    journal = _Journal()
+    journal.complete(hunks)
+    start = journal.scope(hunks, manual=True)
+    journal.complete(hunks, findings=[_finding()], manual=True, run=UUID(int=4))
+
+    _finish_on(journal, start, shown=hunks, rejected=["a.py"])
+
+    assert list(journal.reasons().values()) == [RecheckReason.FINDING]

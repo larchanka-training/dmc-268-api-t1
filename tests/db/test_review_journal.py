@@ -551,6 +551,55 @@ def test_a_run_completing_later_keeps_what_the_earlier_one_recorded(pr: _Pr) -> 
     assert ("a.py", RecheckReason.FINDING) in pr.reasons()
 
 
+def _route(name: str) -> str:
+    return ROUTE.replace("'/x'", f"'/{name}'")
+
+
+def _overlap(pr: _Pr, first: ReviewJob, diff: str, meanwhile: Any, **overrides: Any) -> None:
+    """Прогон `first` ждёт модель, пока идёт `meanwhile`; сверка head перед этим уже его."""
+    model = _answers()
+
+    def other() -> None:
+        meanwhile()
+        pr.vcs.pr_head = first.head_sha
+
+    model.meanwhile = other
+    assert pr.work(first, diff, model, **overrides).status is ReviewRunStatus.COMPLETED
+
+
+def test_a_later_completion_does_not_record_a_route_without_its_guard(pr: _Pr) -> None:
+    """Прогон нового head опирался на запись `authorize`, а прогон прежнего head записал свой
+    вариант роута: запись `authorize` снимается, и роут без неё проверенным не считается."""
+    pr.review(_file("a.py", AUTHORIZE))
+    older, newer = pr.queue(), pr.queue()
+    _overlap(
+        pr, newer, _file("a.py", AUTHORIZE, _route("two")),
+        lambda: pr.work(older, _file("a.py", AUTHORIZE, _route("one")), _answers()),
+    )
+    model = _answers()
+
+    pr.work(pr.queue(), _file("a.py", _route("two")), model)
+
+    assert model.requests, "охрану убрали, а роут без неё модели не ушёл"
+
+
+def test_an_older_completion_does_not_restore_a_route_after_its_guard_is_gone(pr: _Pr) -> None:
+    """Обратный порядок: прогон нового head снял записи файла, а роут в пакет не вошёл; прогон
+    прежнего head, опиравшийся на `authorize`, роут не записывает."""
+    big_route = _route("x" * 1_500)
+    pr.review(_file("a.py", AUTHORIZE))
+    older, newer = pr.queue(), pr.queue()
+    removed = _file("a.py", big_route)
+    _overlap(
+        pr, older, _file("a.py", AUTHORIZE, big_route),
+        lambda: pr.work(newer, _big("0.py") + removed, _answers(), context_limits=ONE_HUNK_LIMITS),
+    )
+
+    run = pr.review(removed)
+
+    assert pr.paths(run) == ["a.py"]
+
+
 @pytest.mark.integration
 @requires_db
 def test_two_completions_of_one_merge_request_write_the_journal_in_turn(clean_db: Any) -> None:

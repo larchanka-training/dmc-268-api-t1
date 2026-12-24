@@ -170,7 +170,10 @@ def with_fresh_entries(scope: Scope, ledger: Iterable[ReviewedHunk]) -> Scope:
     изменить другой прогон того же PR.
 
     Всё решается в сторону лишней проверки: возвращённые в область файлы только добавляются,
-    чужая причина переживает чистый итог этого прогона, удалённая запись не восстанавливается.
+    чужая причина переживает более слабый итог этого прогона, удалённая запись не
+    восстанавливается. Если файл лишился записи, на которую прогон опирался, в нём не
+    записывается и показанное: модель смотрела его рядом с тем, чего в журнале больше нет.
+    `hunks` результата - только то, что ещё можно записать.
     """
     fresh = {(e.path, e.hunk_digest): e for e in ledger}
     occurrences: dict[str, list[tuple[int, str]]] = {}
@@ -184,10 +187,17 @@ def with_fresh_entries(scope: Scope, ledger: Iterable[ReviewedHunk]) -> Scope:
         if entry.recheck_reason is not None
         and ((start := scope.entries.get(key)) is None or start.review_run_id != entry.review_run_id)
     }
+    reverted = _reverted_files(fresh.values(), digests)
+    unsupported = {
+        path
+        for path, digest in scope.entries
+        if path not in scope.reverted_files and (path in reverted or (path, digest) not in fresh)
+    }
     return replace(
         scope,
+        hunks=tuple(hunk for hunk in scope.hunks if hunk.file_path not in unsupported),
         entries={key: entry for key, entry in fresh.items() if key in scope.positions},
-        reverted_files=scope.reverted_files | _reverted_files(fresh.values(), digests),
+        reverted_files=scope.reverted_files | reverted | unsupported,
         foreign_reasons=foreign,
     )
 
@@ -304,7 +314,7 @@ def journal_changes(
                 config_digest=config_digest,
                 review_run_id=review_run_id,
                 recheck_reason=next(
-                    (reason for reason in RecheckReason if applies[reason]), scope.foreign_reasons.get(key)
+                    (r for r in RecheckReason if applies[r] or scope.foreign_reasons.get(key) is r), None
                 ),
                 positions=positions,
                 created_at=now,
