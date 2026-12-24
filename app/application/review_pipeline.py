@@ -25,6 +25,7 @@ from uuid import UUID
 from app.application.context_assembly import ContextLimits
 from app.application.llm_review import LlmLimits, request_review, request_verification
 from app.application.merge_gate_publish import (
+    SETTLE_ATTEMPTS,
     settle_merge_gate,
 )
 from app.application.ports import UnitOfWork
@@ -59,6 +60,7 @@ from app.domain.entities import (
 )
 from app.domain.enums import (
     TERMINAL_STATUSES,
+    CommitComparison,
     CoverageReason,
     ReviewRunStage,
     ReviewRunStatus,
@@ -69,7 +71,7 @@ from app.domain.llm_errors import LlmError, LlmOutputError
 from app.domain.llm_usage import NO_USAGE, LlmUsage
 from app.domain.prompt import PromptTexts, build_review_prompt, prompt_tokens
 from app.domain.run_steps import error_code
-from app.domain.vcs_errors import VcsTransientError
+from app.domain.vcs_errors import VcsError, VcsTransientError
 from app.domain.verification import apply_verdicts, screen_findings
 
 logger = logging.getLogger(__name__)
@@ -116,6 +118,70 @@ def _claim(uow: UnitOfWork, run: ReviewRun, now: datetime) -> ReviewRun | None:
     except RunStateConflict:
         return None
     return claimed
+
+
+# Где коммит прогона относительно свежего head, чтобы прогон считался вытесненным (design D8
+# `incremental-review`). При взятии задачи `diverged` не отменяет: после force-push `GET pulls/{n}`
+# может ещё отдавать прежний head, а к публикации отставание чтений пройдёт.
+_SUPERSEDED_AT_CLAIM = frozenset({CommitComparison.BEHIND})
+_SUPERSEDED_BEFORE_PUBLISHING = frozenset({CommitComparison.BEHIND, CommitComparison.DIVERGED})
+
+
+def _superseding_head(
+    job: ReviewJob, run: ReviewRun, vcs: VcsGateway, superseded: frozenset[CommitComparison]
+) -> str | None:
+    """Свежий head PR, если он вытеснил коммит прогона; иначе `None`.
+
+    Сбой GitHub - тоже `None`: прогон идёт дальше, сверка его не роняет и не отменяет.
+    """
+    try:
+        head = vcs.fetch_pr_metadata(
+            job.repository_full_name, job.pull_request_number, job.installation_id, best_effort=True
+        ).head_sha
+        if head == run.head_sha:
+            return None
+        relation = vcs.compare_commits(job.repository_full_name, head, run.head_sha, job.installation_id)
+    except VcsError:
+        logger.warning("head PR не сверен, прогон продолжается", exc_info=True)
+        return None
+    if relation not in superseded:
+        return None
+    logger.info("прогон вытеснен новым head PR (%s)", relation, extra={"fresh_head_sha": head})
+    return head
+
+
+def _cancel_unclaimed(uow: UnitOfWork, run: ReviewRun, now: datetime) -> bool:
+    """Отменить вытесненный прогон, ещё не захваченный: из `queued`, не тронутого другими.
+
+    `False` - прогон уже изменил кто-то другой, отмены не было."""
+    cancelled = advance(run, ReviewRunStatus.CANCELLED, now).unwrap()
+    try:
+        with uow:
+            uow.review_runs.update(cancelled, previous=run)
+            uow.commit()
+    except RunStateConflict:
+        logger.warning("прогон изменён другим, сообщение подтверждается")
+        return False
+    except Exception as exc:
+        raise ReviewNotStarted(f"прогон {run.id} не отменён") from exc
+    return True
+
+
+def _discard_cancelled(
+    uow: UnitOfWork,
+    run_id: UUID,
+    steps: StepRecorder,
+    usage: LlmUsage,
+    *,
+    last_status: ReviewRunStatus,
+    now: Callable[[], datetime],
+) -> None:
+    """Прогон отменили посреди ревью: это не сбой - открытый шаг брошен, расход модели
+    записан, сообщение уходит в ack, а не в DLQ."""
+    steps.abandon()
+    _record_cancelled_spend(uow, run_id, usage, last_status=last_status)
+    logger.info("прогон %s отменён во время ревью, результат отброшен", run_id)
+    close_abandoned_steps(uow, run_id, now=now(), known=steps.unwritten)
 
 
 def _mark_failed(
@@ -260,10 +326,16 @@ def block_head_of_failed_run(
     return True
 
 
-def _mark_in_progress(uow: UnitOfWork, vcs: VcsGateway, job: ReviewJob, run: ReviewRun) -> None:
-    """`in_progress` на head захваченного прогона (#295). Best-effort: без него прогон
-    идёт дальше, а итог выставит публикация или падение. Одна попытка: повторы поверх
-    повторов адаптера задержали бы старт ревью на минуты, пока GitHub недоступен."""
+def _settle_own_head(
+    uow: UnitOfWork,
+    vcs: VcsGateway,
+    job: ReviewJob,
+    run: ReviewRun,
+    *,
+    failure: str,
+    attempts: int = SETTLE_ATTEMPTS,
+) -> None:
+    """Выставить gate на head прогона (`settle_merge_gate`). Best-effort: сбой - `failure` в лог."""
     try:
         with uow:
             merge_request = uow.merge_requests.get(run.merge_request_id)
@@ -277,12 +349,10 @@ def _mark_in_progress(uow: UnitOfWork, vcs: VcsGateway, job: ReviewJob, run: Rev
             head_sha=job.head_sha,
             installation_id=job.installation_id,
             repository_id=merge_request.repository_id,
-            attempts=1,
+            attempts=attempts,
         )
     except Exception:
-        logger.warning(
-            "check run «Идёт ревью» на %s не выставлен", job.head_sha, exc_info=True
-        )
+        logger.warning("%s на %s не выставлен", failure, job.head_sha, exc_info=True)
 
 
 def reserve_or_refuse(
@@ -346,6 +416,7 @@ def run_review(
     stage_tracer: StageTracer = NO_STAGE_TRACING,
     run_outcome: RunOutcomeRecorder = NO_RUN_OUTCOME,
     billing_enabled: bool = False,
+    incremental_review_enabled: bool = False,
     paused_for: Callable[[], float | None] = lambda: None,
 ) -> None:
     """Довести прогон до терминального состояния.
@@ -368,6 +439,10 @@ def run_review(
     отклоняет сообщение, и оно попадает в DLQ для разбора (`job-queue`). Сбой до
     захвата — чтения или самого захвата — прогон не трогает и бросается
     `ReviewNotStarted`: воркер вернёт сообщение в очередь на повтор (#157).
+    `incremental_review_enabled` — `INCREMENTAL_REVIEW_ENABLED`: при взятии задачи и перед
+    `publishing` head прогона сверяется со свежим head PR, вытесненный прогон переходит в
+    `cancelled` (`_superseding_head`). Ручные прогоны сверяются так же.
+
     `paused_for` — сколько ещё ждать провайдеров на паузе breaker'а (`deferral`);
     не `None` — прогон не захватывается, а откладывается `ReviewDeferred` (#294).
     Сбои правил и AST-окружения шагом не считаются — их гасит сборка
@@ -397,6 +472,14 @@ def run_review(
     # До захвата: на паузе прогон ждёт в `queued`, а не падает на таймаутах провайдера.
     if (wait := paused_for()) is not None:
         raise ReviewDeferred(wait)
+    # Тоже до захвата: сам воркер не ставит «Идёт ревью» вытесненному прогону. Отмену,
+    # случившуюся, пока шла сверка, поймает захват.
+    if incremental_review_enabled and _superseding_head(job, run, vcs_gateway, _SUPERSEDED_AT_CLAIM):
+        if _cancel_unclaimed(uow, run, now()):
+            # «Идёт ревью» мог поставить приём (откат head на коммит с отменённым прогоном):
+            # без итога он остался бы навсегда.
+            _settle_own_head(uow, vcs_gateway, job, run, failure="check run вытесненного прогона")
+        return
 
     started_at = monotonic()
     # Расход всех вызовов модели прогона: адаптер пишет сюда каждый ответ
@@ -418,7 +501,10 @@ def run_review(
     run = claimed
 
     try:
-        _mark_in_progress(uow, vcs_gateway, job, run)
+        # `in_progress` на head захваченного прогона (#295): без него прогон идёт дальше, а итог
+        # выставит публикация или падение. Одна попытка: повторы поверх повторов адаптера
+        # задержали бы старт ревью на минуты, пока GitHub недоступен.
+        _settle_own_head(uow, vcs_gateway, job, run, failure="check run «Идёт ревью»", attempts=1)
 
         steps.start(ReviewRunStage.FETCHING_DIFF)
         diff = fetch_review_diff(job, vcs_gateway, max_bytes=context_limits.diff_max_bytes)
@@ -514,6 +600,28 @@ def run_review(
             # Сводка модели описывает замечания, которых в публикации не будет:
             # публикация возьмёт стандартную.
             result = replace(result, summary=None)
+        # До шага `publishing`, чтобы отменённый прогон не записал замечаний.
+        if incremental_review_enabled:
+            superseded = _superseding_head(job, run, vcs_gateway, _SUPERSEDED_BEFORE_PUBLISHING)
+            if superseded:
+                # Уже отменённый прогон переход не примет - его разберёт общий обработчик ниже.
+                try:
+                    _transition(uow, run, ReviewRunStatus.CANCELLED, now())
+                except Exception:
+                    # Открытого шага здесь нет, а прогон не бывает `failed` при одних
+                    # `completed`-шагах: сбой записи падает в `publishing`. Уже отменённый
+                    # прогон - не сбой, шаг ему не открывается.
+                    if not _was_cancelled(uow, run.id):
+                        steps.start(ReviewRunStage.PUBLISHING)
+                    raise
+            if superseded or _was_cancelled(uow, run.id):
+                _discard_cancelled(uow, run.id, steps, meter.total, last_status=run.status, now=now)
+                if superseded:
+                    # Иначе на прежнем коммите остался бы «Идёт ревью».
+                    _settle_own_head(
+                        uow, vcs_gateway, job, run, failure="check run отменённого прогона"
+                    )
+                return
         # Запись замечаний и переход - уже публикация: их сбой - шаг `publishing`.
         steps.start(ReviewRunStage.PUBLISHING)
         # Модель и затраты - вместе с замечаниями: сбой публикации их не стирает.
@@ -555,12 +663,8 @@ def run_review(
     except Exception as exc:
         if _was_cancelled(uow, job.review_run_id):
             # Ретаргет отменил прогон посреди ревью (`supersede`): переход бросил на
-            # терминальном статусе или публикация отказалась. Это не сбой - открытый
-            # шаг брошен, сообщение уходит в ack, а не в DLQ, head отвечает новый прогон.
-            steps.abandon()
-            _record_cancelled_spend(uow, job.review_run_id, meter.total, last_status=run.status)
-            logger.info("прогон %s отменён во время ревью, результат отброшен", job.review_run_id)
-            close_abandoned_steps(uow, job.review_run_id, now=now(), known=steps.unwritten)
+            # терминальном статусе или публикация отказалась. Head отвечает новый прогон.
+            _discard_cancelled(uow, job.review_run_id, steps, meter.total, last_status=run.status, now=now)
             return
         steps.fail(exc)
         _mark_failed(

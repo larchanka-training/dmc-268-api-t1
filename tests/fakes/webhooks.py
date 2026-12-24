@@ -20,7 +20,7 @@ from app.application.ports.vcs_review import (
     ReviewThreadState,
 )
 from app.domain.entities import PRMetadata, Repository, ReviewJob
-from app.domain.enums import MergeRequestState, Provider
+from app.domain.enums import CommitComparison, MergeRequestState, Provider
 from app.domain.vcs_errors import VcsError, VcsFileTooLargeError
 
 FIXTURES = Path(__file__).parent.parent / "fixtures"
@@ -110,6 +110,7 @@ def a_repository() -> Repository:
 class FakeVcs:
     diff: str = DIFF
     meta: PRMetadata = field(default_factory=pr_metadata)
+    comparison: CommitComparison = CommitComparison.IDENTICAL
     error: VcsError | None = None
     # Содержимое файлов по (путь, sha); отсутствие ключа — файла на коммите нет.
     files: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -145,13 +146,21 @@ class FakeVcs:
         return self.diff
 
     def fetch_pr_metadata(
-        self, repo_full_name: str, pr_number: int, installation_id: int
+        self, repo_full_name: str, pr_number: int, installation_id: int, *, best_effort: bool = False
     ) -> PRMetadata:
         self.calls.append(("metadata", repo_full_name, pr_number, installation_id))
         error = self.metadata_errors.get(pr_number) or self.metadata_error or self.error
         if error is not None:
             raise error
         return self.meta
+
+    def compare_commits(
+        self, repo_full_name: str, base_sha: str, head_sha: str, installation_id: int
+    ) -> CommitComparison:
+        self.calls.append(("compare", repo_full_name, base_sha, head_sha, installation_id))
+        if self.error is not None:
+            raise self.error
+        return self.comparison
 
     def fetch_pr_commit_messages(
         self, repo_full_name: str, pr_number: int, installation_id: int

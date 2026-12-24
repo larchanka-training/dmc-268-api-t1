@@ -9,16 +9,61 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
 
 import pytest
+from pydantic import BaseModel
+
+from app.application.ports.llm_gateway import LlmRequest, LlmResponse
+from app.domain.enums import ReviewRunStatus
+from app.infrastructure.prompts import DEFAULT_PROMPTS_DIR
+from app.infrastructure.queue.rabbitmq import to_wire_message
+from app.infrastructure.vcs.github import GitHubVcsGateway
+from app.infrastructure.vcs.github_auth import GitHubAppAuth
+from app.worker.factory import (
+    Worker,
+    build_review_handler,
+    context_limits,
+    llm_limits,
+    load_checked_prompt_texts,
+)
 
 from ..eval.rules.corpus import CORPUS_DIR, load_case
 from ..eval.rules.oracle import OracleLlmGateway
-from ..fakes.llm_gateway import load_llm_script
+from ..fakes.github_api import (
+    APP_ID,
+    INSTALLATION_ID,
+    REPO_FULL_NAME,
+    FakeGitHub,
+    app_private_key,
+)
+from ..fakes.llm_gateway import (
+    Scripted,
+    ScriptedLlmGateway,
+    finding_json,
+    load_llm_script,
+    review_response,
+    verification_response,
+)
+from ..fakes.queue import FakeChannel, FakeConnection
+from ..fakes.unit_of_work import FakeUnitOfWork
 from .__main__ import main
 from .inputs import from_case, from_git, load_case_file
-from .worker import SandboxConfig, run_sandbox
+from .worker import (
+    SandboxConfig,
+    _Delivery,
+    _Deps,
+    _seed_repository,
+    build_settings,
+    run_sandbox,
+    seed_case,
+)
 
 REPO_ROOT = Path(__file__).parents[2]
 EXAMPLES = Path(__file__).parent / "examples"
@@ -341,3 +386,89 @@ def test_doctor_outside_repo_root_fails_with_hint(tmp_path: Path) -> None:
     assert result.returncode == 1, result.stdout
     assert "✗ запуск не из корня репозитория" in result.stdout
     assert "cd в корень dmc-268-api-t1" in result.stdout
+
+
+# --- incremental-review: вытеснение -----------------------------------------
+
+
+@dataclass
+class _PushingLlmGateway(ScriptedLlmGateway):
+    """Модель, пока которая думает над первым запросом, в PR пушат новые коммиты."""
+
+    push: Callable[[], None] | None = None
+
+    def complete[T: BaseModel](self, request: LlmRequest[T]) -> LlmResponse[T]:
+        if self.push is not None:
+            push, self.push = self.push, None
+            push()
+        return super().complete(request)
+
+
+def test_three_pushes_during_analysis_publish_only_the_last_head() -> None:
+    """Пока прогон A ждёт модель, в PR пушат B и C: A отменяется перед публикацией, B - при
+    взятии задачи без диффа и модели, ревью публикует только C."""
+    private_key = app_private_key()
+    settings = build_settings(SandboxConfig(llm="script"), private_key, external_llm=True)
+    github = FakeGitHub(REPO_FULL_NAME, INSTALLATION_ID, private_key)
+    client = github.client()
+    vcs = GitHubVcsGateway(GitHubAppAuth(APP_ID, private_key, client), client, sleep=lambda _: None)
+    uow = FakeUnitOfWork()
+    _seed_repository(uow, datetime.now(UTC))
+    pr = from_case(load_case(SQL_CASE))
+    job_a = seed_case(pr, 1, github, uow, "rules")
+    head_b, head_c = "b" * 40, "c" * 40
+    github.commit(job_a.head_sha, parent=job_a.base_sha)
+    jobs = [job_a] + [
+        replace(job_a, id=UUID(int=0x3100 + i), review_run_id=UUID(int=0x2100 + i), head_sha=head, action="synchronize")
+        for i, head in enumerate((head_b, head_c))
+    ]
+
+    def push() -> None:
+        run_a = uow.review_runs.get(job_a.review_run_id)
+        assert run_a is not None
+        parent = job_a.head_sha
+        for job in jobs[1:]:
+            github.commit(job.head_sha, parent=parent)
+            github.open_pull(1, base_sha=job_a.base_sha, head_sha=job.head_sha, head_files=dict(pr.head_files))
+            uow.review_runs.add(
+                replace(run_a, id=job.review_run_id, head_sha=job.head_sha, status=ReviewRunStatus.QUEUED)
+            )
+            parent = job.head_sha
+
+    finding = finding_json("app/repositories/users.py", 7, "SQL из строки запроса", severity="high")
+    answer: list[Scripted | LlmResponse[Any] | Exception] = [
+        review_response(finding),
+        verification_response(("F1", "keep")),
+    ]
+    llm = _PushingLlmGateway(answer * 2, push=push)
+    channel = FakeChannel(
+        [
+            (_Delivery(delivery_tag=n), SimpleNamespace(headers={}), json.dumps(to_wire_message(job)).encode())
+            for n, job in enumerate(jobs, start=1)
+        ]
+    )
+    handler = build_review_handler(
+        _Deps(uow, llm, vcs),
+        context_limits(settings),
+        llm_limits(settings),
+        load_checked_prompt_texts(settings, DEFAULT_PROMPTS_DIR),
+        incremental_review_enabled=True,
+    )
+
+    Worker(connection=FakeConnection(), channel=channel).run(handler, limit=len(jobs))  # type: ignore[arg-type]
+
+    runs = [uow.review_runs.get(job.review_run_id) for job in jobs]
+    assert [run.status for run in runs if run] == [
+        ReviewRunStatus.CANCELLED,
+        ReviewRunStatus.CANCELLED,
+        ReviewRunStatus.COMPLETED,
+    ]
+    assert (channel.acked, channel.nacked) == ([1, 2, 3], [])
+    assert [review.commit_id for review in github.reviews_of(1)] == [head_c]
+    # По два вызова модели у A и C; задача B модель не звала и дифф не брала.
+    assert len(llm.requests) == 4
+    assert uow.review_run_steps.list_for_run(jobs[1].review_run_id) == []
+    # На прежних коммитах «Идёт ревью» не осталось: у A и B - итог отмены.
+    last = {check.head_sha: check.status for check in github.check_runs}
+    assert last == {job_a.head_sha: "completed", head_b: "completed", head_c: "completed"}
+    assert github.unexpected == []

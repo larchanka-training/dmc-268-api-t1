@@ -208,6 +208,7 @@ class Stack:
             llm_limits(self.settings),
             load_checked_prompt_texts(self.settings, DEFAULT_PROMPTS_DIR),
             paused_for=paused_for,
+            incremental_review_enabled=self.settings.incremental_review_enabled,
         )
         sweep = None if stale_limit is None else build_maintenance(
             container.unit_of_work,

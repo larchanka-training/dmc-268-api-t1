@@ -24,6 +24,7 @@ from app.application.ports.vcs_review import (
     ReviewThreadState,
 )
 from app.domain.entities import PRMetadata
+from app.domain.enums import CommitComparison
 
 CHECK_RUN_NAME = "dmc-268-ai-review"
 
@@ -46,9 +47,25 @@ class VcsGateway(Protocol):
         ...
 
     def fetch_pr_metadata(
-        self, repo_full_name: str, pr_number: int, installation_id: int
+        self, repo_full_name: str, pr_number: int, installation_id: int, *, best_effort: bool = False
     ) -> PRMetadata:
-        """Свежие метаданные; базовый коммит берётся только отсюда."""
+        """Свежие метаданные; базовый коммит берётся только отсюда.
+
+        `best_effort` — вызывающий переживает сбой: отказ не идёт в счёт breaker'а, чтобы
+        необязательный запрос не разомкнул его перед обязательным.
+        """
+        ...
+
+    def compare_commits(
+        self, repo_full_name: str, base_sha: str, head_sha: str, installation_id: int
+    ) -> CommitComparison:
+        """Где `head_sha` относительно `base_sha` (compare `base...head`).
+
+        `BEHIND` — `head_sha` предок `base_sha`, `AHEAD` — наоборот, `DIVERGED` — истории
+        разошлись (force-push). Коммита нет — `VcsNotFoundError`; прочие сбои и
+        непонятный ответ — `VcsError`. Сравнение необязательно для ревью: отказ не идёт в
+        счёт breaker'а.
+        """
         ...
 
     def fetch_pr_commit_messages(

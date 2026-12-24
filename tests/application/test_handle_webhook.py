@@ -68,6 +68,7 @@ def run_case(
     queue: FakeQueue | None = None,
     base_ref: str | None = None,
     run_outcome: RunOutcomeRecorder = NO_RUN_OUTCOME,
+    incremental: bool = False,
 ) -> tuple[WebhookOutcome, FakeUow, FakeVcs, FakeQueue]:
     uow = uow if uow is not None else FakeUow()
     # Повторный вызов с тем же uow — это повторная доставка: репозиторий
@@ -89,6 +90,7 @@ def run_case(
         now=lambda: NOW,
         new_id=uuid4,
         run_outcome=run_outcome,
+        incremental_review_enabled=incremental,
     )
     return outcome, uow, vcs, queue
 
@@ -1092,3 +1094,127 @@ def test_paused_repository_beats_the_branch_filter() -> None:
     _, _, vcs, _ = _case_with_repository(repository)
 
     assert [check for _, check in vcs.checks] == [AUTO_REVIEW_OFF_CHECK]
+
+
+# --- incremental-review: устаревшая доставка (D9) ------------------------------
+
+# Head коммитов из записанных payload'ов `opened` и `synchronize`.
+HEAD_A = "a1b2c3d4e5f6789012345678abcdef0123456789"
+HEAD_B = "0987654321abcdef0987654321abcdef09876543"
+
+
+def meta_at(head_sha: str) -> Any:
+    return replace(pr_metadata(), head_sha=head_sha)
+
+
+@pytest.mark.parametrize(
+    ("status_of_a", "kind"),
+    [
+        (ReviewRunStatus.QUEUED, "ignored"),
+        (ReviewRunStatus.COMPLETED, "ignored"),
+        # Прогона, отвечающего за коммит, нет: откат на него мог бы так же отставать в метаданных.
+        (ReviewRunStatus.CANCELLED, "failure"),
+        (ReviewRunStatus.FAILED, "failure"),
+    ],
+)
+def test_a_late_delivery_of_a_superseded_push_starts_no_run(status_of_a: ReviewRunStatus, kind: str) -> None:
+    """Доставка A после B: прогона нет в любом случае, ответ зависит от последнего прогона A."""
+    _, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_A), incremental=True)
+    (run_a,) = uow.review_runs.added
+    object.__setattr__(run_a, "status", status_of_a)
+    run_case("synchronize", vcs_meta=meta_at(HEAD_B), uow=uow, queue=queue, incremental=True)
+
+    outcome, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_B), uow=uow, queue=queue, incremental=True)
+
+    assert outcome.kind == kind
+    assert [run.head_sha for run in uow.review_runs.added] == [HEAD_A, HEAD_B]
+    assert len(queue.jobs) == 2
+    assert merge_request_of(uow).head_sha == HEAD_B
+
+
+def test_a_lagging_rollback_to_a_cancelled_commit_is_retried() -> None:
+    """Force-push назад на A, а метаданные ещё показывают B: `ignored` потерял бы ревью A."""
+    _, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_A), incremental=True)
+    (run_a,) = uow.review_runs.added
+    object.__setattr__(run_a, "status", ReviewRunStatus.CANCELLED)
+    run_case("synchronize", vcs_meta=meta_at(HEAD_B), uow=uow, queue=queue, incremental=True)
+
+    outcome, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_B), uow=uow, queue=queue, incremental=True)
+    assert outcome.kind == "failure"
+
+    outcome, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_A), uow=uow, queue=queue, incremental=True)
+    assert outcome.kind == "success"
+    assert [run.head_sha for run in uow.review_runs.added] == [HEAD_A, HEAD_B, HEAD_A]
+
+
+def test_lagging_metadata_fails_the_delivery_and_the_redelivery_starts_the_run() -> None:
+    """`GET pulls/{n}` ещё отдаёт прежний head: `ignored` потерял бы свежий коммит."""
+    _, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_A), incremental=True)
+    commits = uow.commits
+
+    outcome, uow, _, queue = run_case(
+        "synchronize", vcs_meta=meta_at(HEAD_A), uow=uow, queue=queue, incremental=True
+    )
+
+    assert outcome.kind == "failure"
+    assert uow.commits == commits
+    assert merge_request_of(uow).head_sha == HEAD_A
+
+    outcome, uow, _, queue = run_case(
+        "synchronize", vcs_meta=meta_at(HEAD_B), uow=uow, queue=queue, incremental=True
+    )
+
+    assert outcome.kind == "success"
+    assert [run.head_sha for run in uow.review_runs.added] == [HEAD_A, HEAD_B]
+
+
+def test_a_mismatched_head_of_an_unknown_merge_request_fails_the_delivery() -> None:
+    outcome, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_B), incremental=True)
+
+    assert outcome.kind == "failure"
+    assert (uow.commits, queue.jobs) == (0, [])
+
+
+def test_a_stale_delivery_is_checked_before_the_branch_filter() -> None:
+    """Запоздавшая доставка не обновляет запись PR и не ставит check паузы на прежний head."""
+    uow = FakeUow()
+    uow.repositories.add(replace(a_repository(), branch_filter=("release/*",)))
+
+    outcome, uow, vcs, _ = run_case(vcs_meta=meta_at(HEAD_B), uow=uow, incremental=True)
+
+    assert outcome.kind == "failure"
+    assert (uow.commits, vcs.checks) == (0, [])
+
+
+def test_a_retarget_with_a_mismatched_head_is_not_stale() -> None:
+    """`edited` не повторяется свежим push'ем: пропустив его, потеряли бы смену ветки (#222)."""
+    _, uow, _, queue = run_case(vcs_meta=replace(OLD_TARGET, head_sha=HEAD_A), incremental=True)
+
+    outcome, uow, _, queue = run_case(
+        "edited", vcs_meta=replace(NEW_TARGET, head_sha=HEAD_B), uow=uow, queue=queue, incremental=True
+    )
+
+    assert outcome.kind == "success"
+    assert [job.base_sha for job in queue.jobs] == [OLD_BASE, NEW_BASE]
+
+
+def test_synchronize_leaves_the_active_run_of_the_previous_head_alone() -> None:
+    """Вытеснение — в воркере: приём от порядка доставок отменял бы и свежий прогон (D8)."""
+    _, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_A), incremental=True)
+    (old_run,) = uow.review_runs.added
+
+    outcome, uow, _, _ = run_case(
+        "synchronize", vcs_meta=meta_at(HEAD_B), uow=uow, queue=queue, incremental=True
+    )
+
+    assert outcome.kind == "success"
+    stored = uow.review_runs.get(old_run.id)
+    assert stored is not None and stored.status is ReviewRunStatus.QUEUED
+
+
+def test_without_the_flag_a_mismatched_head_starts_a_run() -> None:
+    outcome, uow, _, _ = run_case("synchronize", vcs_meta=meta_at(HEAD_A))
+
+    assert outcome.kind == "success"
+    (run,) = uow.review_runs.added
+    assert run.head_sha == HEAD_B

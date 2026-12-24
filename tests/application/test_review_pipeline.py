@@ -13,6 +13,7 @@ import httpx
 import pytest
 from pydantic import BaseModel, SecretStr
 
+from app.application.circuit_breaker import CircuitBreaker
 from app.application.context_assembly import ContextLimits
 from app.application.llm_review import LlmLimits
 from app.application.merge_gate_publish import (
@@ -28,6 +29,7 @@ from app.application.ports.vcs_review import MergeGateCheck
 from app.application.review_pipeline import ReviewDeferred, ReviewNotStarted, run_review
 from app.application.stale_sweep import sweep_stale_runs
 from app.application.use_cases.build_review_context import REVIEW_DIFF_MAX_LINES
+from app.domain.circuit_breaker import BreakerPolicy
 from app.domain.entities import (
     BalanceCredit,
     MergeRequest,
@@ -38,6 +40,7 @@ from app.domain.entities import (
     RuleRef,
 )
 from app.domain.enums import (
+    CommitComparison,
     CoverageReason,
     FindingSeverity,
     MergeRequestState,
@@ -62,8 +65,11 @@ from app.domain.vcs_errors import DiffTooLargeError, VcsError, VcsTransientError
 from app.infrastructure.llm.fallback import FallbackLlmGateway
 from app.infrastructure.llm.openai_compatible import OpenAiCompatibleGateway
 from app.infrastructure.vcs.errors import VcsNotFoundError
+from app.infrastructure.vcs.github import GitHubVcsGateway
+from app.infrastructure.vcs.github_auth import GitHubAppAuth
 
 from ..fakes.context import FakeCache, FakeExtractor
+from ..fakes.github_api import APP_ID, FakeGitHub, NetworkFault, app_private_key
 from ..fakes.llm_gateway import (
     Scripted,
     ScriptedLlmGateway,
@@ -2151,3 +2157,322 @@ def test_a_run_that_is_not_queued_is_not_deferred(status: ReviewRunStatus) -> No
     _seed_run(uow, status=status)
 
     _run(uow, ScriptedLlmGateway([]), paused_for=lambda: 42.0)
+
+
+# --- incremental-review: вытеснение прогона новым push (D8) --------------------
+
+FRESH_HEAD = "f" * 40
+
+
+def _superseded_vcs(relation: CommitComparison, *, head: str = FRESH_HEAD) -> RecordingVcsGateway:
+    return RecordingVcsGateway(pr_head=head, comparisons={(head, JOB.head_sha): relation})
+
+
+class _NoDiffVcs(RecordingVcsGateway):
+    def fetch_diff(self, *args: Any, **kwargs: Any) -> str:
+        raise AssertionError("дифф вытесненного прогона не запрашивается")
+
+
+class _PushDuringDiff(RecordingVcsGateway):
+    """Push, пока прогон работает: после диффа PR отдаёт `pushed_head`."""
+
+    pushed_head = FRESH_HEAD
+
+    def fetch_diff(self, *args: Any, **kwargs: Any) -> str:
+        self.pr_head = self.pushed_head
+        return super().fetch_diff(*args, **kwargs)
+
+
+def _answers_with_a_finding() -> list[Scripted | LlmResponse[Any] | Exception]:
+    return [
+        review_response(finding_json(CHANGED_FILE, 1, "ошибка"), tokens=30),
+        verification_response(("F1", "keep"), tokens=12),
+    ]
+
+
+def _stored_run(uow: FakeUnitOfWork) -> ReviewRun:
+    run = uow.review_runs.get(JOB.review_run_id)
+    assert run is not None
+    return run
+
+
+@pytest.mark.parametrize("trigger", [TriggerSource.WEBHOOK, TriggerSource.MANUAL])
+def test_a_queued_run_of_a_previous_head_is_cancelled_without_fetching_the_diff(
+    trigger: TriggerSource, caplog: pytest.LogCaptureFixture
+) -> None:
+    uow = FakeUnitOfWork()
+    _seed_run(uow, trigger=trigger)
+    vcs = _NoDiffVcs(pr_head=FRESH_HEAD, comparisons={(FRESH_HEAD, JOB.head_sha): CommitComparison.BEHIND})
+
+    with caplog.at_level(logging.INFO, logger="app.application.review_pipeline"):
+        _run(uow, ScriptedLlmGateway([]), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.CANCELLED
+    assert vcs.compare_requests == [(FRESH_HEAD, JOB.head_sha)]
+    # «Идёт ревью» захват не ставил, а поставленное приёмом сменил бы итог отмены.
+    assert vcs.publications == []
+    assert vcs.attempted_checks == [build_failed_review_check()]
+    assert uow.review_run_steps.list_for_run(JOB.review_run_id) == []
+    assert [r.fresh_head_sha for r in caplog.records if hasattr(r, "fresh_head_sha")] == [FRESH_HEAD]
+
+
+@pytest.mark.parametrize("relation", [CommitComparison.AHEAD, CommitComparison.IDENTICAL])
+def test_a_lagging_head_does_not_cancel_the_run(relation: CommitComparison) -> None:
+    """`GET pulls/{n}` отстаёт от доставки: свежий head — предок коммита прогона."""
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+    vcs = _superseded_vcs(relation)
+
+    _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.COMPLETED
+    assert len(vcs.publications) == 1
+
+
+def test_a_diverged_head_at_claim_is_left_to_the_check_before_publishing() -> None:
+    """Force-push и отставшие метаданные: при взятии `diverged`, к публикации head уже свой."""
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+
+    class CaughtUp(_PushDuringDiff):
+        pushed_head = JOB.head_sha
+
+    vcs = CaughtUp(pr_head=FRESH_HEAD, comparisons={(FRESH_HEAD, JOB.head_sha): CommitComparison.DIVERGED})
+
+    _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.COMPLETED
+    assert len(vcs.publications) == 1
+
+
+@pytest.mark.parametrize("relation", [CommitComparison.BEHIND, CommitComparison.DIVERGED])
+def test_a_push_during_analysis_cancels_the_run_before_publishing(relation: CommitComparison) -> None:
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+    vcs = _PushDuringDiff(pr_head=JOB.head_sha, comparisons={(FRESH_HEAD, JOB.head_sha): relation})
+
+    _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    run = _stored_run(uow)
+    assert (run.status, run.tokens_used) == (ReviewRunStatus.CANCELLED, 42)
+    assert vcs.publications == []
+    assert uow.findings.list_for_run(run.id) == []
+    # «Идёт ревью» захвата сменил итог отменённого прогона.
+    assert vcs.checks == [build_in_progress_check(), build_failed_review_check()]
+    steps = uow.review_run_steps.list_for_run(run.id)
+    assert ReviewRunStage.PUBLISHING not in [step.stage for step in steps]
+    assert ReviewRunStepStatus.RUNNING not in [step.status for step in steps]
+
+
+def test_a_failed_gate_after_supersede_does_not_fail_the_run() -> None:
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+    vcs = _PushDuringDiff(pr_head=JOB.head_sha, comparisons={(FRESH_HEAD, JOB.head_sha): CommitComparison.BEHIND})
+    vcs.check_error = VcsError("check run не принят")
+
+    _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.CANCELLED
+
+
+@pytest.mark.parametrize("failing", ["metadata_error", "compare_error"])
+def test_a_failed_head_check_publishes_the_answer_of_the_model(failing: str) -> None:
+    """Сбой `GET pulls/{n}` или compare — не повод выбрасывать оплаченный ответ."""
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+
+    class BrokenCheck(RecordingVcsGateway):
+        def fetch_diff(self, *args: Any, **kwargs: Any) -> str:
+            self.pr_head = FRESH_HEAD
+            setattr(self, failing, VcsError("GitHub не ответил"))
+            return super().fetch_diff(*args, **kwargs)
+
+    vcs = BrokenCheck(pr_head=JOB.head_sha)
+
+    _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.COMPLETED
+    assert len(vcs.publications) == 1
+
+
+def test_a_run_cancelled_during_analysis_stores_no_findings() -> None:
+    """Статус перечитывается и при прежнем head: отменённый прогон не доходит до `publishing`."""
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+
+    class CancelledDuringDiff(RecordingVcsGateway):
+        def fetch_diff(self, *args: Any, **kwargs: Any) -> str:
+            uow.review_runs.update(replace(_stored_run(uow), status=ReviewRunStatus.CANCELLED))
+            return super().fetch_diff(*args, **kwargs)
+
+    vcs = CancelledDuringDiff(pr_head=JOB.head_sha)
+    # Отмену после захвата замечает переход в `analysing`: дальше модель не идёт.
+    _run(uow, ScriptedLlmGateway([]), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.CANCELLED
+    assert (uow.findings.list_for_run(JOB.review_run_id), vcs.publications) == ([], [])
+
+
+def test_a_run_cancelled_after_verification_stores_no_findings() -> None:
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+
+    class CancellingGateway(ScriptedLlmGateway):
+        def complete[T: BaseModel](self, request: LlmRequest[T]) -> LlmResponse[T]:
+            response = super().complete(request)
+            if not self.answers:
+                uow.review_runs.update(replace(_stored_run(uow), status=ReviewRunStatus.CANCELLED))
+            return response
+
+    vcs = RecordingVcsGateway(pr_head=JOB.head_sha)
+
+    _run(uow, CancellingGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    run = _stored_run(uow)
+    assert (run.status, run.tokens_used) == (ReviewRunStatus.CANCELLED, 42)
+    assert (uow.findings.list_for_run(run.id), vcs.publications) == ([], [])
+    stages = [step.stage for step in uow.review_run_steps.list_for_run(run.id)]
+    assert ReviewRunStage.PUBLISHING not in stages
+
+
+def test_a_failed_cancellation_write_fails_the_publishing_step() -> None:
+    """Сбой записи отмены перед публикацией: прогон не бывает `failed` при одних
+    `completed`-шагах (спека `review-pipeline`)."""
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+    update = uow.review_runs.update
+
+    def rejecting_cancel(run: ReviewRun, **kwargs: Any) -> None:
+        if run.status is ReviewRunStatus.CANCELLED:
+            raise RuntimeError("база не приняла отмену")
+        update(run, **kwargs)
+
+    uow.review_runs.update = rejecting_cancel  # type: ignore[method-assign]
+    vcs = _PushDuringDiff(pr_head=JOB.head_sha, comparisons={(FRESH_HEAD, JOB.head_sha): CommitComparison.BEHIND})
+
+    with pytest.raises(RuntimeError):
+        _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.FAILED
+    last = uow.review_run_steps.list_for_run(JOB.review_run_id)[-1]
+    assert (last.stage, last.status, last.error_code) == (
+        ReviewRunStage.PUBLISHING,
+        ReviewRunStepStatus.FAILED,
+        "INTERNAL_ERROR",
+    )
+
+
+def test_a_run_retargeted_and_superseded_at_once_is_an_ordinary_cancellation() -> None:
+    """Прогон уже отменён сменой ветки, а head тоже другой: шага `publishing` нет, ack."""
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+
+    class RetargetAndPush(_PushDuringDiff):
+        def compare_commits(self, *args: Any) -> CommitComparison:
+            uow.review_runs.update(replace(_stored_run(uow), status=ReviewRunStatus.CANCELLED))
+            return super().compare_commits(*args)
+
+    vcs = RetargetAndPush(pr_head=JOB.head_sha, comparisons={(FRESH_HEAD, JOB.head_sha): CommitComparison.BEHIND})
+
+    _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    run = _stored_run(uow)
+    assert (run.status, run.tokens_used) == (ReviewRunStatus.CANCELLED, 42)
+    stages = [step.stage for step in uow.review_run_steps.list_for_run(run.id)]
+    assert ReviewRunStage.PUBLISHING not in stages
+
+
+def test_a_run_cancelled_while_its_head_was_compared_is_acknowledged() -> None:
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+
+    class CancelledDuringCompare(RecordingVcsGateway):
+        def compare_commits(self, *args: Any) -> CommitComparison:
+            uow.review_runs.update(replace(_stored_run(uow), status=ReviewRunStatus.CANCELLED))
+            return super().compare_commits(*args)
+
+    vcs = CancelledDuringCompare(
+        pr_head=FRESH_HEAD, comparisons={(FRESH_HEAD, JOB.head_sha): CommitComparison.BEHIND}
+    )
+
+    _run(uow, ScriptedLlmGateway([]), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.CANCELLED
+    assert vcs.attempted_checks == []
+
+
+def test_a_failed_gate_after_the_first_check_still_acknowledges() -> None:
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+    vcs = _superseded_vcs(CommitComparison.BEHIND)
+    vcs.check_error = VcsError("check run не принят")
+
+    _run(uow, ScriptedLlmGateway([]), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert _stored_run(uow).status is ReviewRunStatus.CANCELLED
+
+
+def test_a_database_error_at_the_first_check_leaves_the_run_queued() -> None:
+    """Отмену записать не удалось — сообщение стоит повторить (`ReviewNotStarted`, #157)."""
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+
+    def broken(*_: Any, **__: Any) -> NoReturn:
+        raise RuntimeError("база недоступна")
+
+    uow.review_runs.update = broken  # type: ignore[method-assign]
+
+    with pytest.raises(ReviewNotStarted):
+        _run(
+            uow,
+            ScriptedLlmGateway([]),
+            vcs_gateway=_superseded_vcs(CommitComparison.BEHIND),
+            incremental_review_enabled=True,
+        )
+
+    assert _stored_run(uow).status is ReviewRunStatus.QUEUED
+
+
+def test_without_the_flag_the_head_is_not_checked() -> None:
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+    vcs = _superseded_vcs(CommitComparison.BEHIND)
+
+    _run(uow, ScriptedLlmGateway(_answers_with_a_finding()), vcs_gateway=vcs)
+
+    assert _stored_run(uow).status is ReviewRunStatus.COMPLETED
+    assert vcs.compare_requests == []
+    assert len(vcs.publications) == 1
+
+
+def test_a_failed_head_check_does_not_open_the_breaker_before_publishing() -> None:
+    """Настоящий адаптер с breaker'ом: два файла не прочитаны из-за обрывов (ревью это переживает),
+    затем обрывается сверка head. Её отказ не должен стать третьим и закрыть публикацию."""
+    github = FakeGitHub(JOB.repository_full_name, JOB.installation_id, app_private_key())
+    github.open_pull(
+        JOB.pull_request_number,
+        base_sha=JOB.base_sha,
+        head_sha=JOB.head_sha,
+        head_files={"app/a.py": "a = 1\n", "app/b.py": "b = 1\n"},
+    )
+    down = httpx.ConnectError("обрыв")
+    github.network_faults = [
+        # Первый `contents` - правила на базе, следующие два - файлы на head.
+        NetworkFault("GET", r".*/contents/.*", down, passes=1),
+        NetworkFault("GET", r".*/contents/.*", down),
+        # Первые два чтения PR - сверка при взятии задачи и метаданные контекста.
+        NetworkFault("GET", r".*/pulls/\d+", down, passes=2),
+    ]
+    client = github.client()
+    breaker = CircuitBreaker("github", BreakerPolicy(3, 60.0, 60.0), clock=lambda: 0.0)
+    vcs = GitHubVcsGateway(
+        GitHubAppAuth(APP_ID, github.private_key, client), client, sleep=lambda _: None, breaker=breaker
+    )
+    uow = FakeUnitOfWork()
+    _seed_run(uow)
+
+    _run(uow, ScriptedLlmGateway([review_response()]), vcs_gateway=vcs, incremental_review_enabled=True)
+
+    assert github.network_faults == []
+    assert _stored_run(uow).status is ReviewRunStatus.COMPLETED
+    assert len(github.reviews_of(JOB.pull_request_number)) == 1

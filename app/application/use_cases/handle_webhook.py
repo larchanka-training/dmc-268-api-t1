@@ -23,7 +23,10 @@
 коммит не упал и не отменён. Таблицы ключей `X-GitHub-Delivery` нет: повтор после
 нашего сбоя постановки приходит с тем же ключом и был бы отброшен, а так `failed`
 прогон (компенсация в `start_review_run`) повтор не блокирует. Смена целевой ветки
-(`edited` с другой веткой, чем записана у PR, #222) даёт новый прогон.
+(`edited` с другой веткой, чем записана у PR, #222) даёт новый прогон. При
+`INCREMENTAL_REVIEW_ENABLED` доставка push, чей head разошёлся со свежими метаданными,
+прогона не создаёт (`_stale_delivery`); прогоны прежних head приём не отменяет — это дело
+воркера (D8 `incremental-review`).
 
 Гонка параллельных доставок разбирается в `start_review_run`; вебхуку от неё остаются
 исходы: `conflict` — 202 с проекцией победителя, второй отказ индекса — 5xx, и доставку
@@ -74,6 +77,9 @@ from app.domain.webhook import extract_github_event, is_trusted_pull_request
 
 logger = logging.getLogger(__name__)
 
+# Действия, чей head задаёт сам push: только они бывают устаревшими (D9).
+PUSH_ACTIONS = frozenset({"opened", "synchronize"})
+
 
 @dataclass(frozen=True, slots=True)
 class WebhookOutcome:
@@ -84,8 +90,10 @@ class WebhookOutcome:
     авторевью, целевая ветка вне `branch_filter`): прогона и задачи нет. У выключенного
     репозитория, при выключенном авторевью и вне фильтра при этом уходит VCS-вызов: check run
     паузы на head («Ревью выключено в сервисе», «Авторевью выключено в настройках» или «Ветка
-    не в фильтре ревью»); вне фильтра запись PR ещё и обновляется. `failure` —
-    VCS недоступен: прогон не создан, задачи нет. `duplicate` — на этот
+    не в фильтре ревью»); вне фильтра запись PR ещё и обновляется. `ignored` — ещё и устаревшая
+    доставка коммита, чей последний прогон идёт или завершён (D9 `incremental-review`).
+    `failure` — VCS недоступен или метаданные не совпали с доставкой, а прогона на коммите нет
+    либо он `failed` или `cancelled`: прогон не создан, задачи нет. `duplicate` — на этот
     коммит уже есть активный или завершённый не-failed прогон по вебхуку,
     найденный до вставки и до обновления merge_request. `conflict` — гонку отклонил уникальный индекс, проигравший
     откатился и нашёл записи победителя. Оба исхода находят существующий
@@ -111,6 +119,7 @@ def handle_webhook_event(
     now: Callable[[], datetime],
     new_id: Callable[[], UUID],
     run_outcome: RunOutcomeRecorder = NO_RUN_OUTCOME,
+    incremental_review_enabled: bool = False,
 ) -> WebhookOutcome:
     """Принять вебхук: от payload'а до закоммиченного прогона и задачи.
 
@@ -119,6 +128,8 @@ def handle_webhook_event(
     `run_outcome` пишет терминальный переход компенсации `_fail_unenqueued`
     в счётчик прогонов: без записи алерт по доле упавших слеп при падении
     брокера — пайплайн и выметатель этот переход не делают.
+    `incremental_review_enabled` — `INCREMENTAL_REVIEW_ENABLED`: не заводить прогон по
+    устаревшей доставке (`_stale_delivery`).
     """
     event = extract_github_event(payload)
     if event is None:
@@ -167,6 +178,13 @@ def handle_webhook_event(
         )
     except VcsError:
         return WebhookOutcome(kind="failure")
+    # `edited` не проверяется: смену целевой ветки другая доставка не повторит (#222).
+    if (
+        incremental_review_enabled
+        and event.action in PUSH_ACTIONS
+        and event.head_sha != metadata.head_sha
+    ):
+        return _stale_delivery(uow, repository, event)
 
     launch = RunLaunch(
         trigger=TriggerSource.WEBHOOK,
@@ -200,6 +218,29 @@ def handle_webhook_event(
         merge_request=start.merge_request,
         repository=start.repository,
     )
+
+
+def _stale_delivery(uow: UnitOfWork, repository: Repository, event: WebhookEvent) -> WebhookOutcome:
+    """Доставка, чей head разошёлся со свежими метаданными (design D9 `incremental-review`).
+
+    Последний прогон на коммите идёт или завершён — это запоздавший повтор вытесненного
+    коммита. Прогона нет или он `failed`, `cancelled` (как в `_duplicate_of`) — возможно,
+    `GET pulls/{n}` отстаёт от push, в том числе от отката на этот коммит, и `ignored` потерял бы
+    его ревью: сбой даёт 502, и проход повтора (#149) сверит head ещё раз.
+    """
+    with uow as work:
+        merge_request = work.merge_requests.find_by_number(repository.id, event.pr_number)
+        latest = (
+            work.review_runs.find_latest(merge_request.id, event.head_sha)
+            if merge_request is not None
+            else None
+        )
+    known = latest is not None and latest.status not in RETRYABLE_STATUSES
+    logger.info(
+        "head доставки не совпал со свежим head PR",
+        extra={"pr_number": event.pr_number, "head_sha": event.head_sha, "run_in_charge": known},
+    )
+    return WebhookOutcome(kind="ignored" if known else "failure")
 
 
 def _latest_run_on_head(

@@ -186,6 +186,7 @@ async def receive_webhook(
         # счётчик ведёт адаптер телеметрии (как у пайплайна и выметателя), его
         # выдаёт контейнер — роуты телеметрию не импортируют.
         run_outcome=container.run_outcome(),
+        incremental_review_enabled=container.settings.incremental_review_enabled,
     )
     if outcome.kind == "failure":
         raise _scm_unavailable()

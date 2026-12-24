@@ -162,6 +162,8 @@ class FakeGitHub:
     latency_seconds: float = 0.0
     files: dict[tuple[str, str], str] = field(default_factory=dict)
     pulls: dict[int, PullRequest] = field(default_factory=dict)
+    # Родитель каждого объявленного коммита (`commit`): по нему compare отвечает статусом.
+    parents: dict[str, str] = field(default_factory=dict)
     reviews: list[Review] = field(default_factory=list)
     check_runs: list[CheckRun] = field(default_factory=list)
     resolved_threads: set[str] = field(default_factory=set)
@@ -192,6 +194,11 @@ class FakeGitHub:
     def put_file(self, path: str, sha: str, content: str) -> None:
         with self._lock:
             self.files[(path, sha)] = content
+
+    def commit(self, sha: str, *, parent: str) -> None:
+        """Объявить коммит поверх `parent`. Force-push — коммит от другого родителя."""
+        with self._lock:
+            self.parents[sha] = parent
 
     def open_pull(
         self,
@@ -405,8 +412,11 @@ class FakeGitHub:
         return httpx.Response(200, json=items)
 
     def _compare(self, request: httpx.Request, base: str, head: str) -> httpx.Response:
-        if "diff" not in request.headers.get("Accept", ""):
-            return httpx.Response(415, json={"message": "Unsupported Accept"})
+        accept = request.headers.get("Accept", "")
+        if "diff" not in accept:
+            if "json" not in accept:
+                return httpx.Response(415, json={"message": "Unsupported Accept"})
+            return self._comparison(base, head)
         with self._lock:
             pull = next(
                 (p for p in self.pulls.values() if (p.base_sha, p.head_sha) == (base, head)), None
@@ -414,6 +424,30 @@ class FakeGitHub:
         if pull is None:
             return httpx.Response(404, json={"message": "Not Found"})
         return httpx.Response(200, text=pull.diff)
+
+    def _comparison(self, base: str, head: str) -> httpx.Response:
+        """`status` compare по объявленным коммитам; необъявленный коммит - 404."""
+        with self._lock:
+            parents = dict(self.parents)
+
+        def history(sha: str) -> list[str]:
+            chain = [sha]
+            while chain[-1] in parents:
+                chain.append(parents[chain[-1]])
+            return chain
+
+        known = set(parents) | set(parents.values())
+        if base not in known or head not in known:
+            return httpx.Response(404, json={"message": "Not Found"})
+        if base == head:
+            status = "identical"
+        elif head in history(base):
+            status = "behind"
+        elif base in history(head):
+            status = "ahead"
+        else:
+            status = "diverged"
+        return httpx.Response(200, json={"status": status})
 
     def _contents(self, request: httpx.Request, path: str) -> httpx.Response:
         ref = request.url.params.get("ref", "")

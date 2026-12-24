@@ -40,7 +40,7 @@ from app.application.ports.vcs_review import (
     ReviewThreadState,
 )
 from app.domain.entities import PRMetadata
-from app.domain.enums import MergeRequestState
+from app.domain.enums import CommitComparison, MergeRequestState
 from app.domain.vcs_errors import VcsFileTooLargeError
 from app.infrastructure.vcs.errors import (
     VcsAuthError,
@@ -125,9 +125,11 @@ class GitHubVcsGateway:
         return response.text
 
     def fetch_pr_metadata(
-        self, repo_full_name: str, pr_number: int, installation_id: int
+        self, repo_full_name: str, pr_number: int, installation_id: int, *, best_effort: bool = False
     ) -> PRMetadata:
-        response = self._request("GET", f"/repos/{repo_full_name}/pulls/{pr_number}", installation_id)
+        response = self._request(
+            "GET", f"/repos/{repo_full_name}/pulls/{pr_number}", installation_id, best_effort=best_effort
+        )
         try:
             data: dict[str, Any] = response.json()
             state = _translate_state(data)
@@ -151,6 +153,18 @@ class GitHubVcsGateway:
                 "GitHub API вернул неожиданное тело на GET"
                 f" /repos/{repo_full_name}/pulls/{pr_number}: {error!r}"
             ) from error
+
+    def compare_commits(
+        self, repo_full_name: str, base_sha: str, head_sha: str, installation_id: int
+    ) -> CommitComparison:
+        # Нужен только `status`. Список файлов GitHub отдаёт лишь на первой странице, поэтому
+        # вторая страница по одному коммиту — самый короткий ответ.
+        url = f"/repos/{repo_full_name}/compare/{base_sha}...{head_sha}?per_page=1&page=2"
+        response = self._request("GET", url, installation_id, best_effort=True)
+        try:
+            return CommitComparison(response.json()["status"])
+        except (ValueError, KeyError, TypeError) as error:
+            raise VcsError(f"GitHub API вернул неожиданное тело на GET {url}: {error!r}") from error
 
     def fetch_pr_commit_messages(
         self, repo_full_name: str, pr_number: int, installation_id: int
@@ -385,8 +399,11 @@ class GitHubVcsGateway:
         graphql: bool = False,
         already_done: Callable[[], httpx.Response | None] | None = None,
         too_large_statuses: frozenset[int] = frozenset(),
+        best_effort: bool = False,
     ) -> httpx.Response:
-        """Запрос через breaker: на паузе - сбой сразу, исход - в breaker."""
+        """Запрос через breaker: на паузе - сбой сразу, исход - в breaker.
+
+        `best_effort` - отказ GitHub в счёт breaker'а не идёт, ответ - идёт как у всех."""
         breaker = self._breaker
         if breaker is None:
             return self._request_with_retries(
@@ -408,7 +425,8 @@ class GitHubVcsGateway:
             # вложенного, записанная как ответ, - замкнула бы его посреди сбоя.
             if not getattr(error, _BREAKER_COUNTED, False):
                 if isinstance(error, VcsOutageError):
-                    breaker.record_failure()
+                    if not best_effort:
+                        breaker.record_failure()
                 else:
                     breaker.record_answer()
                 _counted(error)

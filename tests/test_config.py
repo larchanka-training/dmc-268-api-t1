@@ -365,6 +365,15 @@ def test_the_token_key_is_read_from_the_environment(monkeypatch: pytest.MonkeyPa
     assert settings.user_token_key is not None
 
 
+def test_incremental_review_is_off_by_default() -> None:
+    assert make_settings().incremental_review_enabled is False
+
+
+def test_incremental_review_is_turned_on_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INCREMENTAL_REVIEW_ENABLED", "true")
+    assert make_settings().incremental_review_enabled is True
+
+
 def test_billing_is_off_by_default() -> None:
     assert make_settings().billing_enabled is False
 

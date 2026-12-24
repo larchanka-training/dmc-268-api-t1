@@ -235,7 +235,9 @@ AST-окружение, правила владельца), анализ — `Ll
 часы и блокировка — `CircuitBreaker` в `app/application/circuit_breaker.py`. Что считать
 отказом, решает адаптер (сеть, таймаут, 5xx — `VcsOutageError`, `LlmUnavailableError`;
 любой ответ провайдера — не отказ), исход пишут `GitHubVcsGateway._request` и
-`FallbackLlmGateway`. Пока GitHub или все провайдеры модели на паузе, `run_review` не
+`FallbackLlmGateway`. Отказ сверки head PR (`best_effort`, change `incremental-review`) в счёт не
+идёт, в том числе пробным вызовом: прогон её переживает и не должен из-за неё потерять
+публикацию. Ответ на неё считается как обычно. Пока GitHub или все провайдеры модели на паузе, `run_review` не
 захватывает прогон, а бросает `ReviewDeferred`: воркер возвращает сообщение `nack` с
 requeue, попытка доставки не тратится. У API breaker'ов нет. Решения —
 `openspec/changes/archive/*-circuit-breaker/design.md`.

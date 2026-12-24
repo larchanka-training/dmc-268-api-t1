@@ -278,3 +278,13 @@ def test_a_permanent_failure_is_remembered_and_costs_nothing_next_pass() -> None
     vcs.calls.clear()
     assert _pass(hooks, vcs, known_stale) == 0
     assert (hooks.payloads_read, vcs.calls, hooks.redelivered) == ([], [], [])
+
+
+def test_a_late_delivery_answered_502_by_the_intake_is_dropped_as_stale() -> None:
+    """Приём отвечает 502 на запоздавшую доставку коммита без действующего прогона
+    (D9 `incremental-review`): повтор сверяет head и не переотправляет её."""
+    hooks = FakeDeliveries([delivery(1, "late", action="synchronize", status_code=502)])
+    known_stale: set[str] = set()
+
+    assert _pass(hooks, FakeVcs(), known_stale) == 0
+    assert (hooks.redelivered, known_stale) == ([], {"late"})

@@ -306,6 +306,26 @@ def worker_exit(monkeypatch: pytest.MonkeyPatch) -> _Exit:
     return _Exit(monkeypatch)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_worker_hands_the_incremental_review_flag_to_the_handler(
+    worker_exit: _Exit, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """`INCREMENTAL_REVIEW_ENABLED` доходит от настроек воркера до обработчика сообщений."""
+    handed: dict[str, Any] = {}
+    build_handler = factory.build_review_handler
+
+    def recording_handler(*args: Any, **kwargs: Any) -> Any:
+        handed.update(kwargs)
+        return build_handler(*args, **kwargs)
+
+    monkeypatch.setattr(factory, "build_review_handler", recording_handler)
+    monkeypatch.setenv("INCREMENTAL_REVIEW_ENABLED", str(enabled).lower())
+
+    worker_exit.start()
+
+    assert handed["incremental_review_enabled"] is enabled
+
+
 def test_the_worker_hands_its_publisher_to_the_maintenance_pass(worker_exit: _Exit) -> None:
     """Без очереди выметенный прогон не перезапускается (#224)."""
     worker_exit.start()
