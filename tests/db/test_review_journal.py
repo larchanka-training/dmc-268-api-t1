@@ -476,18 +476,24 @@ def test_a_failed_gate_of_an_empty_scope_does_not_fail_the_run(pr: _Pr) -> None:
     assert run.status is ReviewRunStatus.COMPLETED
 
 
+class _PushDuringDiff(_Vcs):
+    """Пока прогон `job` читает дифф, PR начинает отдавать другой head."""
+
+    def __init__(self, job: ReviewJob, relation: CommitComparison) -> None:
+        super().__init__()
+        self.job, self.relation = job, relation
+
+    def fetch_diff(self, *args: Any, **kwargs: Any) -> str:
+        self.pr_head = "f" * 40
+        self.comparisons = {("f" * 40, self.job.head_sha): self.relation}
+        return super().fetch_diff(*args, **kwargs)
+
+
 def test_a_superseded_run_with_an_empty_scope_is_cancelled(pr: _Pr) -> None:
     pr.review(TWO_FILES)
     before = pr.journal()
     job = pr.queue()
-
-    class PushDuringDiff(_Vcs):
-        def fetch_diff(self, *args: Any, **kwargs: Any) -> str:
-            self.pr_head = "f" * 40
-            self.comparisons = {("f" * 40, job.head_sha): CommitComparison.DIVERGED}
-            return super().fetch_diff(*args, **kwargs)
-
-    pr.vcs = PushDuringDiff()
+    pr.vcs = _PushDuringDiff(job, CommitComparison.BEHIND)
 
     run = pr.work(job, _one("uv.lock"), ScriptedLlmGateway([]))
 
@@ -496,6 +502,16 @@ def test_a_superseded_run_with_an_empty_scope_is_cancelled(pr: _Pr) -> None:
     with pr.uow:
         statuses = [s.status.value for s in pr.uow.review_run_steps.list_for_run(run.id)]
     assert "running" not in statuses
+
+
+def test_a_lagging_head_after_a_force_push_does_not_cancel_an_empty_scope(pr: _Pr) -> None:
+    """Между двумя сверками нет вызова модели: отставшее чтение отдаёт прежний head, и `diverged`
+    отменил бы прогон живого head."""
+    pr.review(TWO_FILES)
+    job = pr.queue()
+    pr.vcs = _PushDuringDiff(job, CommitComparison.DIVERGED)
+
+    assert pr.work(job, TWO_FILES, ScriptedLlmGateway([])).status is ReviewRunStatus.COMPLETED
 
 
 # --- сводка ----------------------------------------------------------------------------------

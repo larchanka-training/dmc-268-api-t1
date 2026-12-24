@@ -588,8 +588,9 @@ def run_review(
             uow.commit()
         # Решает область, а не то, что вошло в пакет. Ни модели, ни резерва: прогон бесплатный.
         if assembled.scope is not None and not assembled.scope.hunks:
-            # Та же сверка, что перед публикацией: вытесненный прогон не трогает ни журнал, ни gate.
-            if _superseding_head(job, run, vcs_gateway, _SUPERSEDED_BEFORE_PUBLISHING):
+            # Вытесненный прогон не трогает ни журнал, ни gate. Набор - как при взятии задачи: модель
+            # не вызывалась, и после force-push отставшее чтение отменило бы прогон живого head.
+            if _superseding_head(job, run, vcs_gateway, _SUPERSEDED_AT_CLAIM):
                 _transition(uow, run, ReviewRunStatus.CANCELLED, now())
                 _discard_cancelled(uow, run.id, steps, meter.total, last_status=run.status, now=now)
                 _settle_own_head(uow, vcs_gateway, job, run, failure="check run отменённого прогона")
