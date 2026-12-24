@@ -96,7 +96,12 @@ def publish_review(
         findings = tuple(uow.findings.list_for_run(run.id))
         threads = tuple(uow.published_comments.list_threads_for_merge_request(run.merge_request_id))
         merge_request = uow.merge_requests.get(run.merge_request_id)
-        repository = uow.repositories.get(merge_request.repository_id) if merge_request else None
+        # Порог открытых тредов нужен только сводке инкрементального ревью: без флага запросы прежние.
+        repository = (
+            uow.repositories.get(merge_request.repository_id)
+            if incremental_review_enabled and merge_request
+            else None
+        )
     if merge_request is None:
         raise LookupError(f"merge request {run.merge_request_id} not found")
 
@@ -109,7 +114,7 @@ def publish_review(
     to_publish = tuple(f for f in findings if f.id not in covered)
 
     open_threads = None
-    if incremental_review_enabled and repository is not None:
+    if repository is not None:
         blocking = [
             t for t in threads if not t.resolved and severity_at_least(t.finding.severity, repository.min_severity)
         ]

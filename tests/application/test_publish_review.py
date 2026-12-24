@@ -406,6 +406,25 @@ def _publish(uow: FakeUnitOfWork, vcs: RecordingVcsGateway) -> None:
     )
 
 
+def test_without_the_flag_publishing_does_not_read_the_repository(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Репозиторий нужен только порогу открытых тредов: без флага запросы к базе - как прежде."""
+    uow, vcs = FakeUnitOfWork(), RecordingVcsGateway()
+    _seed_prior_thread(uow, severity=FindingSeverity.CRITICAL)
+    read = uow.repositories.get
+    before_review: list[UUID] = []
+
+    def spy(repository_id: UUID) -> Repository | None:
+        if not vcs.publications:
+            before_review.append(repository_id)
+        return read(repository_id)
+
+    monkeypatch.setattr(uow.repositories, "get", spy)
+
+    _publish(uow, vcs)
+
+    assert before_review == []
+
+
 def _inline_drafts(vcs: RecordingVcsGateway) -> tuple[InlineCommentDraft, ...]:
     ((_, drafts),) = vcs.publications
     return drafts
