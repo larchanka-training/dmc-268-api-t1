@@ -3,6 +3,7 @@
 import httpx
 import pytest
 
+from app.domain.vcs_errors import VcsNotFoundError
 from app.infrastructure.vcs.github import GitHubVcsGateway
 from app.infrastructure.vcs.github_auth import GitHubAppAuth
 
@@ -227,3 +228,22 @@ def test_line_separators_inside_a_hunk_line_do_not_shift_numbers(github: FakeGit
     assert _review(github, "app/sep.py", 3, side="LEFT").status_code == 200
     assert _review(github, "app/sep.py", 4).status_code == 422
     assert _review(github, "app/sep.py", 4, side="LEFT").status_code == 422
+
+
+def test_compare_follows_the_declared_ancestry(github: FakeGitHub) -> None:
+    """Статус — про второй коммит пары относительно первого, как у GitHub."""
+    first, second, third, forced = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    github.commit(second, parent=first)
+    github.commit(third, parent=second)
+    github.commit(forced, parent=first)
+    gateway = _gateway(github)
+
+    def compare(base: str, head: str) -> str:
+        return gateway.compare_commits(REPO_FULL_NAME, base, head, INSTALLATION_ID)
+
+    assert compare(third, first) == "behind"
+    assert compare(first, third) == "ahead"
+    assert compare(third, forced) == "diverged"
+    assert compare(third, third) == "identical"
+    with pytest.raises(VcsNotFoundError):
+        compare(third, "9" * 40)

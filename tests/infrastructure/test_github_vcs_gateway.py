@@ -17,7 +17,7 @@ from app.application.circuit_breaker import CircuitBreaker
 from app.domain import vcs_errors
 from app.domain.circuit_breaker import BreakerPolicy
 from app.domain.entities import PRMetadata
-from app.domain.enums import MergeRequestState
+from app.domain.enums import CommitComparison, MergeRequestState
 from app.domain.vcs_errors import VcsFileTooLargeError
 from app.infrastructure.vcs.errors import (
     VcsAuthError,
@@ -1099,3 +1099,37 @@ def test_get_app_is_not_sent_during_the_pause(rsa_key_pair: RsaKeyPair) -> None:
         gateway.app_slug()
 
     assert len(seen) == sent
+
+
+# --- сравнение коммитов ------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", ["ahead", "behind", "diverged", "identical"])
+def test_compare_commits_reads_the_status(rsa_key_pair: RsaKeyPair, status: str) -> None:
+    """Нужен только `status`: `per_page=1&page=2` — вне первой страницы GitHub не отдаёт файлы."""
+    seen: list[httpx.Request] = []
+    gateway = make_gateway(rsa_key_pair, _answering(200, {"status": status}, seen), [])
+
+    base_sha, head_sha = "b" * 40, "a" * 40
+    assert gateway.compare_commits("owner/repo", base_sha, head_sha, INSTALLATION_ID) == CommitComparison(status)
+
+    (request,) = seen
+    assert request.url.path == f"/repos/owner/repo/compare/{base_sha}...{head_sha}"
+    assert dict(request.url.params) == {"per_page": "1", "page": "2"}
+    assert request.headers["Accept"] == "application/vnd.github+json"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, text="не JSON"),
+        httpx.Response(200, json=[]),
+        httpx.Response(200, json={}),
+        httpx.Response(200, json={"status": "unknown"}),
+    ],
+)
+def test_compare_commits_refuses_an_unexpected_body(rsa_key_pair: RsaKeyPair, response: httpx.Response) -> None:
+    gateway = make_gateway(rsa_key_pair, responding([200], response, []), [])
+
+    with pytest.raises(VcsError):
+        gateway.compare_commits("owner/repo", "b" * 40, "a" * 40, INSTALLATION_ID)

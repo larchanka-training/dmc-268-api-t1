@@ -12,7 +12,7 @@ from app.application.ports.vcs_review import (
     ReviewThreadState,
 )
 from app.domain.entities import PRMetadata
-from app.domain.enums import MergeRequestState
+from app.domain.enums import CommitComparison, MergeRequestState
 from app.domain.vcs_errors import VcsError, VcsFileTooLargeError
 
 # Как у `FakeVcs`: первая строка `app/main.py` в диффе для сборки контекста.
@@ -37,6 +37,13 @@ class RecordingVcsGateway:
         default_factory=list
     )
     # Контекст PR для сборки пакета: описание и сообщения коммитов (новые первыми).
+    # Свежий head PR в метаданных и положение коммита прогона относительно него по паре
+    # (свежий head, коммит прогона); пары нет — `VcsError`, как незнакомый коммит.
+    pr_head: str = "a" * 40
+    metadata_error: Exception | None = None
+    comparisons: dict[tuple[str, str], CommitComparison] = field(default_factory=dict)
+    compare_error: Exception | None = None
+    compare_requests: list[tuple[str, str]] = field(default_factory=list)
     pr_title: str = "feat: изменение"
     pr_description: str = ""
     commit_messages: tuple[str, ...] = ()
@@ -73,9 +80,11 @@ class RecordingVcsGateway:
     def fetch_pr_metadata(
         self, repo_full_name: str, pr_number: int, installation_id: int
     ) -> PRMetadata:
+        if self.metadata_error is not None:
+            raise self.metadata_error
         return PRMetadata(
             number=pr_number,
-            head_sha="a" * 40,
+            head_sha=self.pr_head,
             base_sha="b" * 40,
             title=self.pr_title,
             description=self.pr_description,
@@ -86,6 +95,16 @@ class RecordingVcsGateway:
             from_fork=False,
             author_association="OWNER",
         )
+
+    def compare_commits(
+        self, repo_full_name: str, base_sha: str, head_sha: str, installation_id: int
+    ) -> CommitComparison:
+        self.compare_requests.append((base_sha, head_sha))
+        if self.compare_error is not None:
+            raise self.compare_error
+        if (base_sha, head_sha) not in self.comparisons:
+            raise VcsError(f"сравнить {base_sha}...{head_sha} нечем")
+        return self.comparisons[base_sha, head_sha]
 
     def fetch_pr_commit_messages(
         self, repo_full_name: str, pr_number: int, installation_id: int

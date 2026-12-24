@@ -24,6 +24,7 @@ from app.application.ports.vcs_review import (
     ReviewThreadState,
 )
 from app.domain.entities import PRMetadata
+from app.domain.enums import CommitComparison
 
 CHECK_RUN_NAME = "dmc-268-ai-review"
 
@@ -49,6 +50,17 @@ class VcsGateway(Protocol):
         self, repo_full_name: str, pr_number: int, installation_id: int
     ) -> PRMetadata:
         """Свежие метаданные; базовый коммит берётся только отсюда."""
+        ...
+
+    def compare_commits(
+        self, repo_full_name: str, base_sha: str, head_sha: str, installation_id: int
+    ) -> CommitComparison:
+        """Где `head_sha` относительно `base_sha` (compare `base...head`).
+
+        `BEHIND` — `head_sha` предок `base_sha`, `AHEAD` — наоборот, `DIVERGED` — истории
+        разошлись (force-push). Коммита нет — `VcsNotFoundError`; прочие сбои и
+        непонятный ответ — `VcsError`.
+        """
         ...
 
     def fetch_pr_commit_messages(

@@ -42,6 +42,15 @@ class MergeRequestState(StrEnum):
     MERGED = "merged"
 
 
+class CommitComparison(StrEnum):
+    """Где коммит стоит относительно базы сравнения — `status` из compare GitHub."""
+
+    AHEAD = "ahead"
+    BEHIND = "behind"
+    DIVERGED = "diverged"
+    IDENTICAL = "identical"
+
+
 class ReviewRunStatus(StrEnum):
     """Жизненный цикл одной попытки отревьюить коммит."""
 

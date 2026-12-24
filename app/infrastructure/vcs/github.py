@@ -40,7 +40,7 @@ from app.application.ports.vcs_review import (
     ReviewThreadState,
 )
 from app.domain.entities import PRMetadata
-from app.domain.enums import MergeRequestState
+from app.domain.enums import CommitComparison, MergeRequestState
 from app.domain.vcs_errors import VcsFileTooLargeError
 from app.infrastructure.vcs.errors import (
     VcsAuthError,
@@ -151,6 +151,18 @@ class GitHubVcsGateway:
                 "GitHub API вернул неожиданное тело на GET"
                 f" /repos/{repo_full_name}/pulls/{pr_number}: {error!r}"
             ) from error
+
+    def compare_commits(
+        self, repo_full_name: str, base_sha: str, head_sha: str, installation_id: int
+    ) -> CommitComparison:
+        # Нужен только `status`. Список файлов GitHub отдаёт лишь на первой странице, поэтому
+        # вторая страница по одному коммиту — самый короткий ответ.
+        url = f"/repos/{repo_full_name}/compare/{base_sha}...{head_sha}?per_page=1&page=2"
+        response = self._request("GET", url, installation_id)
+        try:
+            return CommitComparison(response.json()["status"])
+        except (ValueError, KeyError, TypeError) as error:
+            raise VcsError(f"GitHub API вернул неожиданное тело на GET {url}: {error!r}") from error
 
     def fetch_pr_commit_messages(
         self, repo_full_name: str, pr_number: int, installation_id: int
