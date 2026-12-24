@@ -1,5 +1,5 @@
-"""Общая половина вебхука и ручного запуска: записать прогон и поставить задачу (D1 change
-`manual-review-launch`).
+"""Общая половина вебхука, ручного запуска и перезапуска выметенного прогона: записать прогон и
+поставить задачу (D1 change `manual-review-launch`).
 
 Вызывающий уже нашёл репозиторий и достал свежие метаданные PR; здесь — дубль, запись
 merge_request и прогона, коммит, разбор гонки и постановка задачи. Правило дубля — у
@@ -64,7 +64,7 @@ from app.domain.enums import (
     TriggerSource,
 )
 from app.domain.lifecycle import advance
-from app.domain.vcs_errors import VcsError
+from app.domain.vcs_errors import VcsError, VcsTransientError
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,8 @@ class RunLaunch:
     """Что запускается: источник, действие для сообщения очереди и PR на коммите.
 
     `action` уходит в `ReviewJob.action` (у вебхука — действие события, у ручного запуска —
-    `manual`); `installation_id` — установка приложения, от имени которой воркер достанет дифф.
+    `manual`, у перезапуска очисткой — `restart`); `installation_id` — установка приложения, от имени которой
+    воркер достанет дифф.
     """
 
     trigger: TriggerSource
@@ -99,8 +100,10 @@ class RunStart:
     `duplicate` — на коммит уже есть прогон по правилу вызывающего, найденный до вставки и до
     обновления merge_request. `conflict` — гонку отклонил уникальный индекс, проигравший
     откатился и нашёл активный прогон победителя. `success` — прогон записан, задача поставлена.
-    `failure` — только у вебхука: head не удалось заблокировать (смена целевой ветки или повтор
-    на head, где последний прогон `failed` или `cancelled`), прогон переведён в `failed`.
+    `failure` — только у прогона с `trigger = webhook` (приём вебхука и перезапуск очисткой):
+    head не удалось заблокировать (смена целевой ветки или повтор на head, где последний
+    прогон `failed` или `cancelled`), прогон переведён в `failed`. `transient` — только у
+    `failure`: сбой GitHub временный (`VcsTransientError`), а не стойкий отказ вроде 403 или 422.
     Кроме `failure`, заполнены `run`, `merge_request` и `repository` —
     из них HTTP-слой собирает проекцию `ReviewJob`.
     """
@@ -109,6 +112,7 @@ class RunStart:
     run: ReviewRun | None = None
     merge_request: MergeRequest | None = None
     repository: Repository | None = None
+    transient: bool = False
 
 
 def start_review_run(
@@ -272,7 +276,7 @@ def start_review_run(
                 exc_info=True,
             )
             _fail_unenqueued(uow, run.id, exc, now(), run_outcome)
-            return RunStart(kind="failure")
+            return RunStart(kind="failure", transient=isinstance(exc, VcsTransientError))
 
     # Задача — после коммита: воркер #36 ожидает, что прогон уже виден в базе,
     # и сообщение без строки кладёт в DLQ. `id` — идентификатор сообщения,

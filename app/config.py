@@ -82,8 +82,9 @@ class Settings(BaseSettings):
         description="How long a non-terminal review run may go without progress before the worker fails it.",
     )
     # Прогресс `queued` — время создания: порог больше любого разумного хвоста
-    # очереди, иначе ждущий прогон выметается и ревью теряется молча. Больше
-    # stale_run_timeout_seconds — проверяет воркер при старте (change queued-run-timeout).
+    # очереди, иначе ждущий прогон выметается зря и тратит единственный автоматический
+    # перезапуск коммита. Больше stale_run_timeout_seconds — проверяет воркер при старте
+    # (change queued-run-timeout).
     queued_run_timeout_seconds: int = Field(
         default=21_600,
         gt=0,

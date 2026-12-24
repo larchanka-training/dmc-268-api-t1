@@ -15,6 +15,7 @@ from sqlalchemy import create_engine
 from app.config import Settings
 from app.domain.entities import ContextPayload, ReviewRun, Session
 from app.domain.enums import ReviewRunStatus, TriggerSource
+from app.domain.ids import new_id
 from app.domain.webhook_redelivery import REDELIVERY_WINDOW, WebhookDelivery
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.telemetry import instrument_engine, sweep_span
@@ -25,6 +26,7 @@ from ..fakes import FakeVcs, webhook_payload
 from ..fakes.installation_catalog import FakeInstallationCatalog
 from ..fakes.unit_of_work import FakeUnitOfWork
 from ..fakes.vcs_gateway import RecordingVcsGateway
+from ..fakes.webhooks import FakeQueue
 from .test_worker_loop import _strict, _worker
 
 NOW = datetime(2026, 10, 17, 12, 0, tzinfo=UTC)
@@ -133,7 +135,8 @@ def test_the_pass_sweeps_stale_runs() -> None:
 
 
 def test_the_pass_hands_the_gateway_and_catalog_to_the_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Без них выметенный прогон не выставил бы gate head (#331)."""
+    """Без шлюза и каталога выметенный прогон не выставил бы gate head (#331), без очереди и
+    `new_id` не перезапустился бы (#224)."""
     seen: dict[str, object] = {}
 
     def sweep(uow: object, **kwargs: object) -> int:
@@ -141,7 +144,7 @@ def test_the_pass_hands_the_gateway_and_catalog_to_the_sweep(monkeypatch: pytest
         return 0
 
     monkeypatch.setattr("app.worker.factory.sweep_stale_runs", sweep)
-    vcs, installations = RecordingVcsGateway(), FakeInstallationCatalog()
+    vcs, installations, queue = RecordingVcsGateway(), FakeInstallationCatalog(), FakeQueue()
 
     build_maintenance(
         FakeUnitOfWork,
@@ -150,10 +153,14 @@ def test_the_pass_hands_the_gateway_and_catalog_to_the_sweep(monkeypatch: pytest
         now=lambda: NOW,
         vcs=vcs,
         installations=installations,
+        queue=queue,
+        new_id=new_id,
     )()
 
     assert seen["vcs"] is vcs
     assert seen["installations"] is installations
+    assert seen["queue"] is queue
+    assert seen["new_id"] is new_id
 
 
 def test_a_failing_step_is_logged_and_does_not_stop_the_other(caplog, monkeypatch) -> None:

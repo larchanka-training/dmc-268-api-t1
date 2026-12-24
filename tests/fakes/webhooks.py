@@ -121,8 +121,12 @@ class FakeVcs:
     commits_error: VcsError | None = None
     # Сбой только метаданных PR - дифф при этом достаётся.
     metadata_error: VcsError | None = None
+    # То же для одного PR, по номеру: остальные отвечают.
+    metadata_errors: dict[int, VcsError] = field(default_factory=dict)
     # Сбой только check run merge gate; выставленные check run - (head_sha, check).
     check_error: VcsError | None = None
+    # То же для одного репозитория, по полному имени: остальные check run принимают.
+    check_errors: dict[str, VcsError] = field(default_factory=dict)
     checks: list[tuple[str, MergeGateCheck]] = field(default_factory=list)
     # Что случилось, пока GitHub принимал первый check run: вызывается один раз, после записи.
     during_first_check: Callable[[], None] | None = None
@@ -144,7 +148,7 @@ class FakeVcs:
         self, repo_full_name: str, pr_number: int, installation_id: int
     ) -> PRMetadata:
         self.calls.append(("metadata", repo_full_name, pr_number, installation_id))
-        error = self.metadata_error or self.error
+        error = self.metadata_errors.get(pr_number) or self.metadata_error or self.error
         if error is not None:
             raise error
         return self.meta
@@ -234,8 +238,9 @@ class FakeVcs:
         self.calls.append(("check", repo_full_name, head_sha, check.conclusion))
         if self.error is not None:
             raise self.error
-        if self.check_error is not None:
-            raise self.check_error
+        error = self.check_errors.get(repo_full_name) or self.check_error
+        if error is not None:
+            raise error
         self.checks.append((head_sha, check))
         if self.during_first_check is not None:
             hook, self.during_first_check = self.during_first_check, None

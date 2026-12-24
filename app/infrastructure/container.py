@@ -357,7 +357,8 @@ class Container:
         Очередь закрывается в своём потоке: `close()` ждёт lock постановки до
         нескольких секунд и не должен останавливать event loop. Эти до 4 с
         прибавляются к graceful-таймауту uvicorn — lifespan shutdown идёт после
-        него — и учтены в stop grace контейнера API (20 с, `infra/app.tf`).
+        него — и учтены в stop grace контейнера API (20 с, `infra/app.tf`). Воркер зовёт
+        его после выхода consume-цикла.
         """
         try:
             await self._run_changes.close()

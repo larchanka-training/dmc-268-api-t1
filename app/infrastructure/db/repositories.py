@@ -369,6 +369,17 @@ class SqlAlchemyReviewRunRepo:
         ).first()
         return m.review_run_to_domain(row) if row else None
 
+    def count_failed(self, merge_request_id: UUID, head_sha: str) -> int:
+        return self._session.scalars(
+            select(func.count())
+            .select_from(ReviewRunRow)
+            .where(
+                ReviewRunRow.merge_request_id == merge_request_id,
+                ReviewRunRow.head_sha == head_sha,
+                ReviewRunRow.status == ReviewRunStatus.FAILED,
+            )
+        ).one()
+
     def list_unfinished(self) -> list[ReviewRun]:
         rows = self._session.scalars(
             select(ReviewRunRow).where(ReviewRunRow.status.not_in(TERMINAL_STATUSES))
