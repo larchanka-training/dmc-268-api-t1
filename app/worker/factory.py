@@ -429,12 +429,15 @@ def llm_limits(settings: Settings) -> LlmLimits:
 
 def model_chain(settings: Settings) -> tuple[str, ...]:
     """Настроенная цепочка моделей - основная и фоллбэк, а не ответившая: часть дайджеста
-    конфигурации журнала проверенных hunk'ов (`incremental-review`)."""
+    конфигурации журнала проверенных hunk'ов (`incremental-review`). Reasoning effort провайдера
+    меняет то, как проверяли, и идёт вместе с его моделью."""
+    effort = settings.eurorouter_reasoning_effort
+    eurorouter = f"eurorouter:{settings.eurorouter_model}" + (f":{effort}" if effort else "")
     if settings.llm_backend == "ollama":
-        hosted = (f"eurorouter:{settings.eurorouter_model}",) if settings.llm_hosted_fallback else ()
+        hosted = (eurorouter,) if settings.llm_hosted_fallback else ()
         return (f"ollama:{settings.ollama_model}", *hosted)
     if settings.llm_backend == "eurorouter":
-        return (f"eurorouter:{settings.eurorouter_model}",)
+        return (eurorouter,)
     return (str(settings.llm_backend),)
 
 

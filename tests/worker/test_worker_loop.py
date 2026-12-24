@@ -345,14 +345,18 @@ def test_the_worker_hands_the_model_chain_to_the_handler(
 
 
 @pytest.mark.parametrize(
-    ("backend", "fallback", "chain"),
+    ("backend", "fallback", "effort", "chain"),
     [
-        ("ollama", False, ("ollama:local",)),
-        ("ollama", True, ("ollama:local", "eurorouter:hosted")),
-        ("eurorouter", False, ("eurorouter:hosted",)),
+        ("ollama", False, "high", ("ollama:local",)),
+        ("ollama", True, None, ("ollama:local", "eurorouter:hosted")),
+        ("ollama", True, "high", ("ollama:local", "eurorouter:hosted:high")),
+        ("eurorouter", False, None, ("eurorouter:hosted",)),
+        ("eurorouter", False, "low", ("eurorouter:hosted:low",)),
     ],
 )
-def test_the_model_chain_is_the_configured_one(backend: str, fallback: bool, chain: tuple[str, ...]) -> None:
+def test_the_model_chain_is_the_configured_one(
+    backend: str, fallback: bool, effort: str | None, chain: tuple[str, ...]
+) -> None:
     settings = Settings(
         _env_file=None,
         database_url="postgresql+psycopg://t:t@localhost/t",
@@ -364,6 +368,7 @@ def test_the_model_chain_is_the_configured_one(backend: str, fallback: bool, cha
         eurorouter_base_url="https://api.example.test/v1",
         eurorouter_model="hosted",
         eurorouter_api_keys="key",
+        eurorouter_reasoning_effort=effort,
     )
 
     assert factory.model_chain(settings) == chain
