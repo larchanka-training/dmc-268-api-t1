@@ -535,6 +535,14 @@ class RepoRules:
     rules: tuple[RepoRule, ...] = ()
     rejected: tuple[RejectedRule, ...] = ()
     fetched_at: datetime | None = None
+    # SHA-256 текста файла; пусто, когда текста нет.
+    text_digest: str = field(default="", compare=False)
+
+    @property
+    def digest(self) -> str:
+        """Дайджест правил для дайджеста конфигурации ревью (`incremental-review`): по тексту,
+        а без него - свой у каждого статуса."""
+        return self.text_digest or f"status:{self.status.value}"
 
 
 @dataclass(frozen=True, slots=True)

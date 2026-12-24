@@ -43,6 +43,7 @@ from app.domain.review_scope import (
     journal_changes,
     review_scope,
     split_segments,
+    with_fresh_entries,
 )
 
 from ..application.test_context_assembly import JOB, LIMITS
@@ -109,6 +110,7 @@ class _Journal:
         rules_budget: Sequence[str] = (),
         config: str = CONFIG,
         manual: bool = False,
+        run: UUID = RUN_ID,
     ) -> JournalChanges:
         scope = self.scope(hunks, config=config, manual=manual)
         changes = journal_changes(
@@ -121,7 +123,7 @@ class _Journal:
             rules_budget_paths=rules_budget,
             merge_request_id=MR_ID,
             config_digest=config,
-            review_run_id=RUN_ID,
+            review_run_id=run,
             now=NOW,
             new_id=lambda: UUID(int=next(self._ids)),
         )
@@ -763,3 +765,91 @@ def test_a_hunk_is_covered_only_while_the_reviewed_hunks_of_its_file_stay_intact
                 known = []
             reviewed[name] = [d for d in digests if d in known or (name, d) in sent]
     assert covered_total, "последовательность что-то покрывала, иначе свойство проверено впустую"
+
+
+# --- журнал, изменённый другим прогоном, пока этот работал -----------------------------------
+
+
+def _finish_on(journal: _Journal, start: Scope, *, shown: Sequence[Hunk] = ()) -> JournalChanges:
+    """Прогон с областью `start` дошёл до `completed`: изменения считаются на свежих записях."""
+    changes = journal_changes(
+        with_fresh_entries(start, journal.entries()),
+        shown=shown,
+        findings=(),
+        suppressed_finding_ids=(),
+        rejected_paths=(),
+        rules_unavailable=False,
+        rules_budget_paths=(),
+        merge_request_id=MR_ID,
+        config_digest=CONFIG,
+        review_run_id=UUID(int=3),
+        now=NOW,
+        new_id=lambda: UUID(int=next(journal._ids)),
+    )
+    journal.repo.delete_files(MR_ID, CONFIG, changes.reverted_files)
+    journal.repo.delete_other_files(MR_ID, changes.diff_files)
+    journal.repo.upsert_many(changes.upserts)
+    return changes
+
+
+def test_a_late_position_refresh_keeps_the_reason_written_by_another_run() -> None:
+    hunks = _hunks(_diff("a.py", AUTHORIZE))
+    journal = _Journal()
+    journal.complete(hunks)
+    start = journal.scope(hunks)
+    journal.complete(hunks, findings=[_finding()], manual=True, run=UUID(int=4))
+
+    _finish_on(journal, start)
+
+    assert list(journal.reasons().values()) == [RecheckReason.FINDING]
+
+
+@pytest.mark.parametrize("known_at_start", [True, False])
+def test_a_clean_result_does_not_erase_a_finding_of_a_run_that_completed_meanwhile(known_at_start: bool) -> None:
+    hunks = _hunks(_diff("a.py", AUTHORIZE))
+    journal = _Journal()
+    if known_at_start:
+        journal.complete(hunks)
+    start = journal.scope(hunks, manual=True)
+    journal.complete(hunks, findings=[_finding()], manual=True, run=UUID(int=4))
+
+    _finish_on(journal, start, shown=hunks)
+
+    assert list(journal.reasons().values()) == [RecheckReason.FINDING]
+
+
+def test_a_reason_known_at_start_is_cleared_by_a_clean_recheck() -> None:
+    hunks = _hunks(_diff("a.py", AUTHORIZE))
+    journal = _Journal()
+    journal.complete(hunks, findings=[_finding()])
+    start = journal.scope(hunks)
+
+    _finish_on(journal, start, shown=hunks)
+
+    assert list(journal.reasons().values()) == [None]
+
+
+def test_a_hunk_recorded_by_another_run_and_absent_here_returns_the_file() -> None:
+    """Другой прогон успел записать hunk, которого в этом диффе нет: записи файла снимаются целиком."""
+    authorize, route = _hunks(_diff("a.py", AUTHORIZE, ROUTE))
+    journal = _Journal()
+    journal.complete([route])
+    start = journal.scope([route])
+    journal.complete([authorize, route])
+
+    changes = _finish_on(journal, start)
+
+    assert changes.reverted_files == {"a.py"}
+    assert journal.reasons() == {}
+
+
+def test_an_entry_deleted_by_another_run_is_not_restored() -> None:
+    hunks = _hunks(_diff("a.py", AUTHORIZE))
+    journal = _Journal()
+    journal.complete(hunks)
+    start = journal.scope(hunks)
+    journal.repo.delete_files(MR_ID, CONFIG, {"a.py"})
+
+    _finish_on(journal, start)
+
+    assert journal.reasons() == {}

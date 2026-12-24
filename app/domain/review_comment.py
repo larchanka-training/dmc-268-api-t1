@@ -54,14 +54,26 @@ def format_summary_comment(
     *,
     findings: tuple[Finding, ...],
     coverage: ReviewCoverage,
+    open_threads: tuple[int, FindingSeverity] | None = None,
 ) -> str:
-    """Сводка модели, а под ней — риски и файлы, которые строит код (#279)."""
+    """Сводка модели, а под ней — риски и файлы, которые строит код (#279).
+
+    `open_threads` - сколько незакрытых тредов не ниже порога и сам порог: модель тредов не
+    видит, поэтому эту строку код добавляет под любой сводкой (`incremental-review`).
+    """
     lines = [problem, ""]
     if positives:
         lines.append("**Сделано хорошо**")
         lines.extend(f"- {item}" for item in positives)
         lines.append("")
     lines.append(f"**Объём доработки:** {effort}")
+    if open_threads is not None:
+        count, threshold = open_threads
+        lines.extend([
+            "",
+            f"**Открытые замечания:** в этом PR остаются незакрытые треды уровня {threshold.value} и выше: "
+            f"{count} — они блокируют мердж, см. треды PR.",
+        ])
     risks = _risk_lines(findings)
     if risks:
         lines.extend(["", "**Риски**", *risks])
@@ -75,7 +87,7 @@ _RISK_SEVERITIES = (FindingSeverity.CRITICAL, FindingSeverity.HIGH)
 
 # Предел GitHub на комментарий — 65 536 символов, а имена файлов пишет автор PR: и число
 # путей, и длина каждого ограничены, иначе POST ревью отклонят и не опубликуется ничего.
-# 4 группы × 50 путей × ~210 символов — около 42 000.
+# 5 групп × 50 путей × ~210 символов — около 52 500.
 _MAX_PATHS_PER_GROUP = 50
 _MAX_PATH_CHARS = 200
 
@@ -96,6 +108,7 @@ def _file_lines(coverage: ReviewCoverage) -> list[str]:
         group
         for group in (
             ("проверено", "Проверены", coverage.reviewed),
+            ("проверено раньше", "Проверены раньше: изменения не менялись с прежнего ревью", coverage.previously),
             ("частично", "Частично: часть изменений не вошла в лимит контекста", coverage.partial),
             ("не проверено", "Не проверены: изменения не вошли в лимит контекста", coverage.not_reviewed),
             ("отброшено фильтром", "Отброшены фильтром: lock-файлы, сгенерированные, бандлы, vendor, бинарные и слишком большие изменения", coverage.filtered),

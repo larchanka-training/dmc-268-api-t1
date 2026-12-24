@@ -8,7 +8,7 @@
 import hashlib
 import json
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from uuid import UUID
 
@@ -107,6 +107,20 @@ class Scope:
     positions: Mapping[_Key, tuple[int, ...]]
     # Записи этой конфигурации о hunk'ах PR diff.
     entries: Mapping[_Key, ReviewedHunk]
+    # Причины, записанные другими прогонами, пока этот работал (`with_fresh_entries`).
+    foreign_reasons: Mapping[_Key, RecheckReason] = field(default_factory=dict)
+
+    def is_covered(self, hunk: Hunk) -> bool:
+        """Покрыт ли hunk записью, которую прогон не удаляет. У ручного прогона запись в область
+        не входит, но покрывает так же."""
+        key = _key(hunk)
+        entry = self.entries.get(key)
+        return (
+            entry is not None
+            and entry.recheck_reason is None
+            and hunk.file_path not in self.reverted_files
+            and len(self.positions.get(key, ())) == 1
+        )
 
 
 def review_scope(
@@ -148,6 +162,33 @@ def review_scope(
         reverted_files=reverted,
         positions={key: tuple(found) for key, found in positions.items()},
         entries={key: entry for key, entry in entries.items() if key in positions},
+    )
+
+
+def with_fresh_entries(scope: Scope, ledger: Iterable[ReviewedHunk]) -> Scope:
+    """Область прогона на записях, перечитанных перед записью журнала: пока он работал, их мог
+    изменить другой прогон того же PR.
+
+    Всё решается в сторону лишней проверки: возвращённые в область файлы только добавляются,
+    чужая причина переживает чистый итог этого прогона, удалённая запись не восстанавливается.
+    """
+    fresh = {(e.path, e.hunk_digest): e for e in ledger}
+    occurrences: dict[str, list[tuple[int, str]]] = {}
+    for (path, digest), found in scope.positions.items():
+        occurrences.setdefault(path, []).extend((n, digest) for n in found)
+    digests = {path: [digest for _, digest in sorted(found)] for path, found in occurrences.items()}
+    foreign = {
+        key: entry.recheck_reason
+        for key, entry in fresh.items()
+        # Обновление позиций прогон и причину не меняет: чужая причина - та, что от другого прогона.
+        if entry.recheck_reason is not None
+        and ((start := scope.entries.get(key)) is None or start.review_run_id != entry.review_run_id)
+    }
+    return replace(
+        scope,
+        entries={key: entry for key, entry in fresh.items() if key in scope.positions},
+        reverted_files=scope.reverted_files | _reverted_files(fresh.values(), digests),
+        foreign_reasons=foreign,
     )
 
 
@@ -262,7 +303,9 @@ def journal_changes(
                 hunk_digest=digest,
                 config_digest=config_digest,
                 review_run_id=review_run_id,
-                recheck_reason=next((reason for reason in RecheckReason if applies[reason]), None),
+                recheck_reason=next(
+                    (reason for reason in RecheckReason if applies[reason]), scope.foreign_reasons.get(key)
+                ),
                 positions=positions,
                 created_at=now,
                 updated_at=now,
