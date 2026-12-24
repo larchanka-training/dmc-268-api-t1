@@ -19,6 +19,10 @@ from app.domain.prompt import PromptTexts
 # Длиннее - hunk нового файла режется на сегменты: целиком большой файл в пакет не входит.
 SEGMENT_MAX_LINES = 80
 
+# Путь входит в уникальный ключ журнала, а запись btree PostgreSQL не длиннее 2704 байт вместе с
+# id запроса и двумя дайджестами. Файл с путём длиннее не записывается и проверяется каждый раз.
+JOURNAL_PATH_MAX_BYTES = 2048
+
 
 def hunk_digest(hunk: Hunk) -> str:
     """SHA-256 начала старой стороны и строк hunk'а как есть, с маркерами.
@@ -292,6 +296,8 @@ def journal_changes(
     upserts: list[ReviewedHunk] = []
     for key, positions in scope.positions.items():
         path, digest = key
+        if len(path.encode("utf-8", "surrogatepass")) > JOURNAL_PATH_MAX_BYTES:
+            continue
         copies = shown_by_key.get(key)
         if copies is None:
             # Непоказанное и покрытое: запись прежняя, но позиции должны отвечать нынешнему диффу.

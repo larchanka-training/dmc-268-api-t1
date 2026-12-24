@@ -5,6 +5,7 @@
 """
 
 import datetime as dt
+import hashlib
 import threading
 from collections.abc import Sequence
 from dataclasses import replace
@@ -512,6 +513,23 @@ def test_a_lagging_head_after_a_force_push_does_not_cancel_an_empty_scope(pr: _P
     pr.vcs = _PushDuringDiff(job, CommitComparison.DIVERGED)
 
     assert pr.work(job, TWO_FILES, ScriptedLlmGateway([])).status is ReviewRunStatus.COMPLETED
+
+
+# --- длинные пути ----------------------------------------------------------------------------
+
+
+def test_a_path_too_long_for_the_index_is_not_journaled_and_is_reviewed_again(pr: _Pr) -> None:
+    """Ключ btree не длиннее 2704 байт: без предела запись журнала падала бы после публикации на
+    каждом push. Путь случайный - повторы PostgreSQL сжал бы."""
+    long = "src/" + "/".join(hashlib.sha256(str(n).encode()).hexdigest() for n in range(48)) + ".py"
+    assert len(long) > 3_000
+    diff = _one(long) + _one("b.py")
+
+    first = pr.review(diff)
+
+    assert first.status is ReviewRunStatus.COMPLETED
+    assert [entry.path for entry in pr.journal()] == ["b.py"]
+    assert pr.paths(pr.review(diff)) == [long]
 
 
 # --- сводка ----------------------------------------------------------------------------------
