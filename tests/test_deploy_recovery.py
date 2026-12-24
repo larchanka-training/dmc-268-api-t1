@@ -425,6 +425,14 @@ def test_recovery_step_gets_the_state_passphrase() -> None:
         assert steps[step]["env"]["TF_VAR_state_passphrase"] == "${{ secrets.STATE_PASSPHRASE_DMC268_T1 }}", step
 
 
+def test_the_stand_builds_and_applies_the_plan_with_incremental_review() -> None:
+    """Флаг — у всех трёх шагов OpenTofu: иначе apply разошёлся бы с проверенным планом."""
+    workflow = yaml.safe_load(DEPLOY_WORKFLOW.read_text())
+    steps = {s.get("id"): s for s in workflow["jobs"]["deploy"]["steps"]}
+    for step in ("infra", "plan", "apply"):
+        assert steps[step]["env"]["TF_VAR_incremental_review_enabled"] == "true", step
+
+
 def decrypt(path: Path, key: str) -> str:
     return subprocess.run(
         ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "600000", "-pass", "env:KEY", "-in", str(path)],
