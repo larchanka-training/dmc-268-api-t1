@@ -64,7 +64,7 @@ from app.domain.hunk_context import (
 )
 from app.domain.repo_rules import RULES_PATH, applicable_rules
 from app.domain.review_coverage import ReviewCoverage, review_coverage
-from app.domain.review_scope import Scope
+from app.domain.review_scope import Scope, split_segments
 from app.domain.secret_redaction import may_hold_secrets, redact_secrets
 from app.domain.untrusted import fence, sanitize
 
@@ -220,26 +220,27 @@ def assemble_context(
         for path in (f.file_path, f.old_path)
         if path is not None
     }
-    to_show: dict[str, Sequence[Hunk]] = {f.file_path: f.hunks for f in reviewable}
+    # Список, а не словарь по пути: при смене типа файл <-> симлинк git пишет один путь двумя секциями.
+    to_show: list[tuple[ParsedFile, Sequence[Hunk]]] = [(f, f.hunks) for f in reviewable]
     # Файлы, часть hunk'ов которых проверена раньше: окно показало бы их изменения как
     # неизменённый код под чужим заголовком.
     partly_covered: set[str] = set()
     if scope is not None:
-        in_scope: dict[str, list[Hunk]] = {}
-        for hunk in scope.hunks:
-            in_scope.setdefault(hunk.file_path, []).append(hunk)
-        to_show = {path: in_scope.get(path, ()) for path in to_show}
+        in_scope = set(scope.hunks)
+        to_show = [
+            (f, tuple(hunk for hunk in split_segments(f).hunks if hunk in in_scope)) for f in reviewable
+        ]
         partly_covered = {h.file_path for h in scope.covered}
-    candidate_paths = tuple(path for path, hunks in to_show.items() if hunks)
+    candidate_paths = tuple(dict.fromkeys(h.file_path for _, hunks in to_show for h in hunks))
     wanted = sum(Budget.cost(item) for item, _ in _rule_items(rules, candidate_paths, safe_paths))
     rules_share = budget.split(min(limits.rules_max_tokens * BYTES_PER_TOKEN, wanted))
 
     shown: list[Hunk] = []
     # Элементы `diff` по файлам: второй проход заменяет их у файла целиком.
     diff_items: dict[str, list[dict[str, Any]]] = {}
-    for parsed in reviewable:
+    for parsed, hunks in to_show:
         safe_path = safe_paths[parsed.file_path]
-        for hunk in to_show[parsed.file_path]:
+        for hunk in hunks:
             # Обезвреживание текст не укорачивает, а символ стоит в пакете не меньше байта:
             # ханк длиннее остатка не поместится. Отбрасываем его до `sanitize`, которая
             # раздувает управляющие символы в 8 раз и выводила воркер за память (#328).
@@ -276,18 +277,18 @@ def assemble_context(
     # Второй проход - только файлы, у которых вошли все hunk'и: окну без изменения не место.
     # Файлы с секретами по имени не расширяются: `redact_secrets` ловит не всякий секрет.
     complete = [
-        (parsed, source)
-        for parsed in reviewable
+        (parsed, hunks, source)
+        for parsed, hunks in to_show
         if (source := sources.get(parsed.file_path)) is not None
-        and to_show[parsed.file_path]
+        and hunks
         and parsed.file_path not in partly_covered
         and not may_hold_secrets(parsed.file_path)
-        and len(shown_by_file.get(parsed.file_path, ())) == len(to_show[parsed.file_path])
+        and len(shown_by_file.get(parsed.file_path, ())) == len(hunks)
     ]
     whole: set[str] = set()
-    for parsed, source in complete:
+    for parsed, hunks, source in complete:
         if len(source.encode("utf-8")) <= WHOLE_FILE_MAX_BYTES:
-            views = expand_hunks(to_show[parsed.file_path], source, source.count("\n") + 1)
+            views = expand_hunks(hunks, source, source.count("\n") + 1)
             # Виды, равные исходным, - файл уже целиком в hunk'ах (новый файл): тоже `whole_file`.
             if _expand(budget, diff_items, parsed, views, safe_paths):
                 whole.add(parsed.file_path)
@@ -302,10 +303,9 @@ def assemble_context(
             _take_ast(budget, body, omitted, file_ast, "imports", "\n".join(file_ast.outline.imports))
 
     surrounding = False
-    for parsed, source in complete:
+    for parsed, hunks, source in complete:
         if parsed.file_path in whole:
             continue
-        hunks = to_show[parsed.file_path]
         views = expand_hunks(hunks, source, SURROUNDING_LINES)
         # Окно, равное исходным hunk'ам, ничего не добавило: уровень `surrounding` не ставится.
         if views != tuple(h.text for h in hunks) and _expand(budget, diff_items, parsed, views, safe_paths):

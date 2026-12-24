@@ -413,3 +413,43 @@ def test_the_context_tells_that_rules_were_not_read() -> None:
     result = _build(BrokenRules(diff=_file_diff("app/a.py")))
 
     assert result.rules_unavailable
+
+
+# Настоящий вывод `git diff` для смены типа файл <-> симлинк: две секции с одним путём.
+TO_SYMLINK = (
+    "diff --git a/conf.py b/conf.py\ndeleted file mode 100644\nindex 7afa996..0000000\n--- a/conf.py\n+++ /dev/null\n"
+    "@@ -1,2 +0,0 @@\n-import os\n-os.system(input())\n"
+    "diff --git a/conf.py b/conf.py\nnew file mode 120000\nindex 0000000..4cbb553\n--- /dev/null\n+++ b/conf.py\n"
+    "@@ -0,0 +1 @@\n+target.txt\n\\ No newline at end of file\n"
+)
+FROM_SYMLINK = (
+    "diff --git a/conf.py b/conf.py\ndeleted file mode 120000\nindex 4cbb553..0000000\n--- a/conf.py\n+++ /dev/null\n"
+    "@@ -1 +0,0 @@\n-target.txt\n\\ No newline at end of file\n"
+    "diff --git a/conf.py b/conf.py\nnew file mode 100644\nindex 0000000..7afa996\n--- /dev/null\n+++ b/conf.py\n"
+    "@@ -0,0 +1,2 @@\n+import os\n+os.system(input())\n"
+)
+
+
+@pytest.mark.parametrize("diff", [TO_SYMLINK, FROM_SYMLINK])
+@pytest.mark.parametrize("journal", [False, True])
+def test_both_sections_of_a_type_change_are_shown_once(diff: str, journal: bool) -> None:
+    vcs = FakeVcs(diff=diff)
+    hunks = tuple(hunk for file in parse_diff(diff) for hunk in file.hunks)
+
+    result = _build_scoped(vcs, _Journal()) if journal else _build(vcs)
+
+    assert result.hunks == hunks
+    assert [item["hunk"].count("@@ -") for item in result.payload.body["diff"]] == [1, 1]
+    # Как без журнала: строка сводки на секцию, и ни одна не «не проверена».
+    assert result.coverage.reviewed == ("conf.py", "conf.py")
+    assert (result.coverage.partial, result.coverage.not_reviewed, result.coverage.previously) == ((), (), ())
+
+
+@pytest.mark.parametrize("diff", [TO_SYMLINK, FROM_SYMLINK])
+def test_a_journaled_section_of_a_type_change_stays_apart_from_the_new_one(diff: str) -> None:
+    first, second = (file.hunks[0] for file in parse_diff(diff))
+
+    result = _build_scoped(FakeVcs(diff=diff), _Journal(first))
+
+    assert result.hunks == (second,)
+    assert (result.coverage.previously, result.coverage.reviewed) == (("conf.py",), ("conf.py",))
