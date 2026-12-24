@@ -342,6 +342,13 @@ class Settings(BaseSettings):
         description="Проверять баланс плательщика репозитория перед вызовом модели",
     )
 
+    # Инкрементальное ревью (change `incremental-review`). Выключен - сервис ведёт себя как без
+    # change: откат на стенде - выключить флаг.
+    incremental_review_enabled: bool = Field(
+        default=False,
+        description="Вытеснять прогоны прежних head новым push и не принимать устаревшие доставки",
+    )
+
     # Повтор упавших доставок вебхука (#149): GitHub сам их не повторяет. Без
     # GITHUB_APP_ID и ключа повтор выключен, даже если флаг включён.
     webhook_redelivery_enabled: bool = Field(

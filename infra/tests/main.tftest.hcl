@@ -274,6 +274,28 @@ run "worker_grace_covers_hosted_fallback" {
   }
 }
 
+run "incremental_review_is_off_by_default" {
+  command = plan
+
+  assert {
+    condition     = contains(docker_container.api.env, "INCREMENTAL_REVIEW_ENABLED=false") && contains(docker_container.worker["dmc268-worker"].env, "INCREMENTAL_REVIEW_ENABLED=false")
+    error_message = "Без incremental_review_enabled инкрементальное ревью выключено и у api, и у воркера."
+  }
+}
+
+run "incremental_review_flag_reaches_api_and_worker" {
+  command = plan
+
+  variables {
+    incremental_review_enabled = true
+  }
+
+  assert {
+    condition     = contains(docker_container.api.env, "INCREMENTAL_REVIEW_ENABLED=true") && contains(docker_container.worker["dmc268-worker"].env, "INCREMENTAL_REVIEW_ENABLED=true")
+    error_message = "incremental_review_enabled доходит до api и воркера окружением."
+  }
+}
+
 run "billing_flag_reaches_worker" {
   command = plan
 

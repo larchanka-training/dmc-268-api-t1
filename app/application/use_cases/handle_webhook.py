@@ -111,6 +111,7 @@ def handle_webhook_event(
     now: Callable[[], datetime],
     new_id: Callable[[], UUID],
     run_outcome: RunOutcomeRecorder = NO_RUN_OUTCOME,
+    incremental_review_enabled: bool = False,
 ) -> WebhookOutcome:
     """Принять вебхук: от payload'а до закоммиченного прогона и задачи.
 

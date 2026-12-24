@@ -346,6 +346,7 @@ def run_review(
     stage_tracer: StageTracer = NO_STAGE_TRACING,
     run_outcome: RunOutcomeRecorder = NO_RUN_OUTCOME,
     billing_enabled: bool = False,
+    incremental_review_enabled: bool = False,
     paused_for: Callable[[], float | None] = lambda: None,
 ) -> None:
     """Довести прогон до терминального состояния.

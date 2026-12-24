@@ -450,6 +450,13 @@ variable "billing_enabled" {
   default     = false
 }
 
+# Инкрементальное ревью (change incremental-review): вытеснение прогонов новым push.
+variable "incremental_review_enabled" {
+  type        = bool
+  description = "Инкрементальное ревью у api и воркера (INCREMENTAL_REVIEW_ENABLED)."
+  default     = false
+}
+
 # Зеркало Literal в app/config.py. Пусто - параметр не уходит в запрос: не каждая
 # модель его знает (#267).
 variable "eurorouter_reasoning_effort" {

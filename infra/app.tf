@@ -91,6 +91,7 @@ resource "docker_container" "api" {
     # Приём оплаты Stripe — тоже только API; пустые — приём выключен.
     "STRIPE_WEBHOOK_SECRET=${var.stripe_webhook_secret}",
     "STRIPE_API_KEY=${var.stripe_api_key}",
+    "INCREMENTAL_REVIEW_ENABLED=${var.incremental_review_enabled}",
   ])
 
   ports {
@@ -257,5 +258,6 @@ resource "docker_container" "worker" {
     "EUROROUTER_REASONING_EFFORT=${var.eurorouter_reasoning_effort}",
     # Баланс сверяет только воркер, API показывает его и без флага.
     "BILLING_ENABLED=${var.billing_enabled}",
+    "INCREMENTAL_REVIEW_ENABLED=${var.incremental_review_enabled}",
   ])
 }

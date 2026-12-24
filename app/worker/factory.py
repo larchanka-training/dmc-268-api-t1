@@ -435,11 +435,14 @@ def build_review_handler(
     *,
     run_outcome: RunOutcomeRecorder = NO_RUN_OUTCOME,
     billing_enabled: bool = False,
+    incremental_review_enabled: bool = False,
     paused_for: Callable[[], float | None] = lambda: None,
 ) -> MessageHandler:
     """Собрать обработчик сообщения: разбор + `run_review`.
 
     `billing_enabled` — проверять баланс плательщика перед вызовом модели (`BILLING_ENABLED`).
+
+    `incremental_review_enabled` — `INCREMENTAL_REVIEW_ENABLED`: сверять head прогона со свежим.
 
     `run_outcome` — запись исходов прогонов в бизнес-метрики; в проде его
     передаёт composition root (`run_worker`) адаптером телеметрии, общим для
@@ -475,6 +478,7 @@ def build_review_handler(
                     stage_tracer=stage_tracer,
                     run_outcome=run_outcome,
                     billing_enabled=billing_enabled,
+                    incremental_review_enabled=incremental_review_enabled,
                     paused_for=paused_for,
                 )
             except ReviewDeferred:
@@ -787,6 +791,7 @@ def run_worker(load_settings: Callable[[], Settings]) -> None:
             prompt_texts,
             run_outcome=run_outcome,
             billing_enabled=settings.billing_enabled,
+            incremental_review_enabled=settings.incremental_review_enabled,
             paused_for=lambda: deferral(breakers.vcs, list(breakers.llm.values())),
         )
     except BaseException:
