@@ -202,6 +202,7 @@ def reviewed_hunk_to_domain(row: ReviewedHunkRow) -> ReviewedHunk:
         config_digest=row.config_digest,
         review_run_id=row.review_run_id,
         recheck_reason=row.recheck_reason,
+        positions=tuple(row.positions),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )

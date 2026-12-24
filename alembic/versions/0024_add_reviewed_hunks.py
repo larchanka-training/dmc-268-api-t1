@@ -42,6 +42,7 @@ def upgrade() -> None:
         sa.Column("path", sa.Text(), nullable=False),
         sa.Column("hunk_digest", sa.String(length=64), nullable=False),
         sa.Column("config_digest", sa.String(length=64), nullable=False),
+        sa.Column("positions", postgresql.ARRAY(sa.Integer()), nullable=False),
         sa.Column("recheck_reason", _RECHECK_REASON, nullable=True),
         sa.Column("review_run_id", sa.Uuid(), nullable=False),
         sa.Column("id", sa.Uuid(), nullable=False),

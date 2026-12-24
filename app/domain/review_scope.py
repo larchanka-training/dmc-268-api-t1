@@ -7,8 +7,7 @@
 
 import hashlib
 import json
-from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import UUID
@@ -81,6 +80,10 @@ def _segments(hunk: Hunk) -> tuple[Hunk, ...]:
     return tuple(segments)
 
 
+# Ключ записи в пределах запроса на изменение и конфигурации: путь и дайджест hunk'а.
+_Key = tuple[str, str]
+
+
 @dataclass(frozen=True, slots=True)
 class Scope:
     """Область ревью прогона и то, что о PR diff нужно записи журнала и сводке."""
@@ -93,10 +96,12 @@ class Scope:
     covered: tuple[Hunk, ...]
     # Все файлы с hunk'ами в PR diff.
     diff_files: frozenset[str]
-    # Файлы, у которых исчез проверенный hunk: в области целиком, записи пишутся заново.
+    # Файлы, где проверенное исчезло или переставлено: в области целиком, записи пишутся заново.
     reverted_files: frozenset[str]
-    # Файлы с записями при этой конфигурации, которых в PR diff больше нет.
-    gone_files: frozenset[str]
+    # Номера вхождений каждого дайджеста среди hunk'ов своего файла, в порядке PR diff.
+    positions: Mapping[_Key, tuple[int, ...]]
+    # Записи этой конфигурации о hunk'ах PR diff.
+    entries: Mapping[_Key, ReviewedHunk]
 
 
 def review_scope(
@@ -109,17 +114,21 @@ def review_scope(
     """Непокрытые hunk'и PR diff. `manual` - прогон, поставленный пользователем: весь дифф."""
     hunks = tuple(pr_hunks)
     keys = [_key(hunk) for hunk in hunks]
-    copies = Counter(keys)
+    positions: dict[_Key, list[int]] = {}
+    digests: dict[str, list[str]] = {}
+    for path, digest in keys:
+        of_file = digests.setdefault(path, [])
+        positions.setdefault((path, digest), []).append(len(of_file))
+        of_file.append(digest)
     entries = {(e.path, e.hunk_digest): e for e in ledger if e.config_digest == config_digest}
-    diff_files = frozenset(hunk.file_path for hunk in hunks)
-    reverted = frozenset(path for path, digest in entries if path in diff_files and (path, digest) not in copies)
+    reverted = _reverted_files(entries.values(), digests)
 
     in_scope: list[Hunk] = []
     covered: list[Hunk] = []
     recheck: set[Hunk] = set()
     for hunk, key in zip(hunks, keys, strict=True):
         # Повторяющийся в файле дайджест журнал не покрывает: копия прошла бы по записи оригинала.
-        entry = None if manual or copies[key] > 1 else entries.get(key)
+        entry = None if manual or len(positions[key]) > 1 else entries.get(key)
         if entry is not None and entry.recheck_reason is None and hunk.file_path not in reverted:
             covered.append(hunk)
             continue
@@ -130,10 +139,32 @@ def review_scope(
         hunks=tuple(in_scope),
         recheck=frozenset(recheck),
         covered=tuple(covered),
-        diff_files=diff_files,
+        diff_files=frozenset(digests),
         reverted_files=reverted,
-        gone_files=frozenset(path for path, _ in entries if path not in diff_files),
+        positions={key: tuple(found) for key, found in positions.items()},
+        entries={key: entry for key, entry in entries.items() if key in positions},
     )
+
+
+def _reverted_files(
+    entries: Iterable[ReviewedHunk], digests: Mapping[str, Sequence[str]]
+) -> frozenset[str]:
+    """Файлы PR diff, где записанные дайджесты по порядку позиций - не подпоследовательность нынешних.
+
+    Так видны и исчезнувший hunk, и убранная копия, и перестановка; новые hunk'и порядок не меняют.
+    """
+    recorded: dict[str, list[tuple[int, str]]] = {}
+    for entry in entries:
+        recorded.setdefault(entry.path, []).extend((n, entry.hunk_digest) for n in entry.positions)
+    reverted = set()
+    for path, occurrences in recorded.items():
+        if path not in digests:
+            continue
+        rest = iter(digests[path])
+        # `in` по итератору расходует его: следующий дайджест ищется только дальше.
+        if not all(digest in rest for _, digest in sorted(occurrences)):
+            reverted.add(path)
+    return frozenset(reverted)
 
 
 def findings_by_hunk(
@@ -184,14 +215,18 @@ def journal_changes(
     now: datetime,
     new_id: Callable[[], UUID],
 ) -> JournalChanges:
-    """Изменения журнала по итогам прогона.
+    """Изменения журнала по итогам прогона; зовётся и при пустой области - обновить позиции и удалить.
 
+    По записи на путь и дайджест: показана хоть одна копия - новая запись, иначе прежняя.
     `shown` - hunk'и области, вошедшие в запрос к модели; `findings` - принятые находки;
     `suppressed_finding_ids` - те из них, что подавил тред, закрытый человеком и не устаревший;
     `rejected_paths` - пути отсеянных кандидатов (без дублей принятых находок) в виде путей диффа.
     """
     sent = set(shown)
-    copies = Counter(_key(hunk) for hunk in (*scope.hunks, *scope.covered))
+    shown_by_key: dict[_Key, list[Hunk]] = {}
+    for hunk in scope.hunks:
+        if hunk in sent:
+            shown_by_key.setdefault(_key(hunk), []).append(hunk)
     # Подавленная находка причиной не считается, кроме critical: такой hunk не «проверен без находок».
     counted = [
         f for f in findings if f.severity is FindingSeverity.CRITICAL or f.id not in suppressed_finding_ids
@@ -199,25 +234,31 @@ def journal_changes(
     with_finding = findings_by_hunk(counted, scope.hunks)
 
     upserts: list[ReviewedHunk] = []
-    for hunk in scope.hunks:
-        key = _key(hunk)
-        if hunk not in sent or copies[key] > 1:
+    for key, positions in scope.positions.items():
+        path, digest = key
+        copies = shown_by_key.get(key)
+        if copies is None:
+            # Непоказанное и покрытое: запись прежняя, но позиции должны отвечать нынешнему диффу.
+            entry = scope.entries.get(key)
+            if entry is not None and path not in scope.reverted_files:
+                upserts.append(replace(entry, positions=positions, updated_at=now))
             continue
         applies = {
             RecheckReason.RULES_UNAVAILABLE: rules_unavailable,
-            RecheckReason.RULES_BUDGET: hunk.file_path in rules_budget_paths,
-            RecheckReason.FINDING: hunk in with_finding,
-            RecheckReason.REJECTED: hunk.file_path in rejected_paths,
+            RecheckReason.RULES_BUDGET: path in rules_budget_paths,
+            RecheckReason.FINDING: any(hunk in with_finding for hunk in copies),
+            RecheckReason.REJECTED: path in rejected_paths,
         }
         upserts.append(
             ReviewedHunk(
                 id=new_id(),
                 merge_request_id=merge_request_id,
-                path=key[0],
-                hunk_digest=key[1],
+                path=path,
+                hunk_digest=digest,
                 config_digest=config_digest,
                 review_run_id=review_run_id,
                 recheck_reason=next((reason for reason in RecheckReason if applies[reason]), None),
+                positions=positions,
                 created_at=now,
                 updated_at=now,
             )

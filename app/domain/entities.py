@@ -364,6 +364,9 @@ class ReviewedHunk:
 
     Ключ в пределах запроса на изменение — путь, дайджест hunk'а и дайджест конфигурации.
     `recheck_reason` пусто — hunk покрыт и модели повторно не уходит.
+    `positions` — номера всех вхождений дайджеста среди hunk'ов файла в PR diff последнего
+    прогона `completed`, с нуля: по ним видно, что проверенное убрали или переставили.
+    Повторяющийся в файле дайджест запись не покрывает.
     """
 
     id: UUID
@@ -373,6 +376,7 @@ class ReviewedHunk:
     config_digest: str
     review_run_id: UUID
     recheck_reason: RecheckReason | None
+    positions: tuple[int, ...]
     created_at: datetime
     updated_at: datetime
 

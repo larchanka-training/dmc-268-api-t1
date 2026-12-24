@@ -9,6 +9,7 @@ import datetime as dt
 import pytest
 from alembic.config import Config
 from sqlalchemy import text
+from sqlalchemy.exc import ProgrammingError
 
 from alembic import command
 from app.application.ports.unit_of_work import UnitOfWork
@@ -69,10 +70,10 @@ def journal(request):
         yield work, first, second
 
 
-def _entry(merge_request_id, run_id, path="a.py", hunk="h1", config="c1", reason=None, at=NOW):
+def _entry(merge_request_id, run_id, path="a.py", hunk="h1", config="c1", reason=None, at=NOW, positions=(0,)):
     return ReviewedHunk(
         id=new_id(), merge_request_id=merge_request_id, path=path, hunk_digest=hunk, config_digest=config,
-        review_run_id=run_id, recheck_reason=reason, created_at=at, updated_at=at,
+        review_run_id=run_id, recheck_reason=reason, positions=positions, created_at=at, updated_at=at,
     )
 
 
@@ -97,12 +98,12 @@ def test_a_rechecked_hunk_updates_the_entry_instead_of_adding_one(journal) -> No
     work.reviewed_hunks.upsert_many([first])
     work.commit()
 
-    work.reviewed_hunks.upsert_many([_entry(mr, second_run, at=LATER)])
+    work.reviewed_hunks.upsert_many([_entry(mr, second_run, at=LATER, positions=(1, 4))])
     work.commit()
 
     [stored] = work.reviewed_hunks.list_for_config(mr, "c1")
     assert (stored.id, stored.created_at) == (first.id, NOW)
-    assert (stored.review_run_id, stored.recheck_reason) == (second_run, None)
+    assert (stored.review_run_id, stored.recheck_reason, stored.positions) == (second_run, None, (1, 4))
     assert stored.updated_at > NOW
 
 
@@ -160,6 +161,23 @@ def test_nothing_to_write_or_delete_is_allowed(journal) -> None:
     work.reviewed_hunks.delete_files(mr, "c1", [])
 
     assert _keys(work, mr) == {("a.py", "h1")}
+
+
+def test_a_key_repeated_in_one_call_is_refused(journal) -> None:
+    work, (mr, (run, _)), _ = journal
+    with pytest.raises((ValueError, ProgrammingError)):
+        work.reviewed_hunks.upsert_many([_entry(mr, run), _entry(mr, run)])
+
+
+def test_a_write_larger_than_one_statement_allows_is_stored(journal) -> None:
+    """У PostgreSQL не больше 65 535 параметров на запрос - около 6,5 тысяч записей."""
+    work, (mr, (run, _)), _ = journal
+    entries = [_entry(mr, run, hunk=f"h{n}") for n in range(8_000)]
+
+    work.reviewed_hunks.upsert_many(entries)
+    work.commit()
+
+    assert len(work.reviewed_hunks.list_for_config(mr, "c1")) == 8_000
 
 
 def test_an_uncommitted_entry_is_rolled_back(journal) -> None:

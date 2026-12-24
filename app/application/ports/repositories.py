@@ -226,7 +226,7 @@ class ReviewedHunkRepo(Protocol):
     def list_for_config(self, merge_request_id: UUID, config_digest: str) -> list[ReviewedHunk]: ...
 
     def upsert_many(self, entries: Sequence[ReviewedHunk]) -> None:
-        """Записать; запись с тем же ключом получает причину и прогон новой. Ключи в списке не повторяются."""
+        """Записать; запись с тем же ключом получает позиции, причину и прогон новой. Ключи в списке не повторяются."""
         ...
 
     def delete_files(self, merge_request_id: UUID, config_digest: str, paths: Collection[str]) -> None:

@@ -428,6 +428,8 @@ class ReviewedHunkRow(Base, UuidPrimaryKeyMixin, TimestampMixin):
     # SHA-256 в hex.
     hunk_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     config_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Номера вхождений дайджеста среди hunk'ов файла в PR diff.
+    positions: Mapped[list[int]] = mapped_column(ARRAY(Integer), nullable=False)
     # NULL — hunk покрыт и из области ревью исключается.
     recheck_reason: Mapped[RecheckReason | None] = mapped_column(_enum(RecheckReason, "recheck_reason"))
     review_run_id: Mapped[uuid.UUID] = mapped_column(

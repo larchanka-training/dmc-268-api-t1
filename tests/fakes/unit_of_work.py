@@ -554,12 +554,16 @@ class FakeReviewedHunkRepo:
         )
 
     def upsert_many(self, entries: Sequence[ReviewedHunk]) -> None:
-        for entry in entries:
-            key = (entry.merge_request_id, entry.path, entry.hunk_digest, entry.config_digest)
+        keys = [(e.merge_request_id, e.path, e.hunk_digest, e.config_digest) for e in entries]
+        if len(set(keys)) != len(keys):
+            # PostgreSQL отклоняет запрос, где один ключ вставляется дважды.
+            raise ValueError("ключ журнала повторяется в одной записи")
+        for key, entry in zip(keys, entries, strict=True):
             stored = self._by_key.get(key)
             if stored is not None:
                 entry = replace(
                     stored,
+                    positions=entry.positions,
                     recheck_reason=entry.recheck_reason,
                     review_run_id=entry.review_run_id,
                     updated_at=entry.updated_at,

@@ -205,7 +205,7 @@ def test_the_role_reads_and_writes_the_review_journal(app_engine) -> None:
     _, run = _seed(app_engine)
     entry = ReviewedHunk(
         id=new_id(), merge_request_id=run.merge_request_id, path="a.py", hunk_digest="h", config_digest="c",
-        review_run_id=run.id, recheck_reason=None, created_at=NOW, updated_at=NOW,
+        review_run_id=run.id, recheck_reason=None, positions=(0,), created_at=NOW, updated_at=NOW,
     )
     with SqlAlchemyUnitOfWork(app_engine) as work:
         work.reviewed_hunks.upsert_many([entry])
