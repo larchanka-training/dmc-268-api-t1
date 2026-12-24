@@ -374,6 +374,9 @@ jobs:
           # Ревью за деньги плательщика (#286, #405): плательщики и стартовые балансы
           # на стенде назначены до включения.
           TF_VAR_billing_enabled: "true"
+          # Инкрементальное ревью (change incremental-review): только непроверенные
+          # изменения, новый push вытесняет идущий прогон прежнего head.
+          TF_VAR_incremental_review_enabled: "true"
         run: |
           .github/scripts/deploy/mark.sh
           .github/scripts/deploy/infra.sh
