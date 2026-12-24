@@ -91,9 +91,9 @@ class WebhookOutcome:
     репозитория, при выключенном авторевью и вне фильтра при этом уходит VCS-вызов: check run
     паузы на head («Ревью выключено в сервисе», «Авторевью выключено в настройках» или «Ветка
     не в фильтре ревью»); вне фильтра запись PR ещё и обновляется. `ignored` — ещё и устаревшая
-    доставка коммита, на котором прогон уже есть (D9 `incremental-review`). `failure` —
-    VCS недоступен или метаданные не совпали с доставкой, а прогона на коммите нет: прогон не
-    создан, задачи нет. `duplicate` — на этот
+    доставка коммита, чей последний прогон идёт или завершён (D9 `incremental-review`).
+    `failure` — VCS недоступен или метаданные не совпали с доставкой, а прогона на коммите нет
+    либо он `failed` или `cancelled`: прогон не создан, задачи нет. `duplicate` — на этот
     коммит уже есть активный или завершённый не-failed прогон по вебхуку,
     найденный до вставки и до обновления merge_request. `conflict` — гонку отклонил уникальный индекс, проигравший
     откатился и нашёл записи победителя. Оба исхода находят существующий
@@ -223,12 +223,19 @@ def handle_webhook_event(
 def _stale_delivery(uow: UnitOfWork, repository: Repository, event: WebhookEvent) -> WebhookOutcome:
     """Доставка, чей head разошёлся со свежими метаданными (design D9 `incremental-review`).
 
-    Прогон на коммите уже есть, в любом статусе, — это запоздавший повтор вытесненного коммита.
-    Прогона нет — возможно, `GET pulls/{n}` отстаёт от push, и `ignored` потерял бы свежий
-    коммит: сбой даёт 502, и проход повтора (#149) сверит head ещё раз.
+    Последний прогон на коммите идёт или завершён — это запоздавший повтор вытесненного
+    коммита. Прогона нет или он `failed`, `cancelled` (как в `_duplicate_of`) — возможно,
+    `GET pulls/{n}` отстаёт от push, в том числе от отката на этот коммит, и `ignored` потерял бы
+    его ревью: сбой даёт 502, и проход повтора (#149) сверит head ещё раз.
     """
     with uow as work:
-        known = _latest_run_on_head(work, repository, event) is not None
+        merge_request = work.merge_requests.find_by_number(repository.id, event.pr_number)
+        latest = (
+            work.review_runs.find_latest(merge_request.id, event.head_sha)
+            if merge_request is not None
+            else None
+        )
+    known = latest is not None and latest.status not in RETRYABLE_STATUSES
     logger.info(
         "head доставки не совпал со свежим head PR",
         extra={"pr_number": event.pr_number, "head_sha": event.head_sha, "has_run": known},

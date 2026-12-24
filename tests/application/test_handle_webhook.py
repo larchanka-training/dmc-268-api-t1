@@ -1107,9 +1107,18 @@ def meta_at(head_sha: str) -> Any:
     return replace(pr_metadata(), head_sha=head_sha)
 
 
-@pytest.mark.parametrize("status_of_a", [ReviewRunStatus.QUEUED, ReviewRunStatus.CANCELLED])
-def test_a_late_delivery_of_a_superseded_push_is_ignored(status_of_a: ReviewRunStatus) -> None:
-    """Доставка A после B: на A прогон есть в любом статусе — повтор вытесненного коммита."""
+@pytest.mark.parametrize(
+    ("status_of_a", "kind"),
+    [
+        (ReviewRunStatus.QUEUED, "ignored"),
+        (ReviewRunStatus.COMPLETED, "ignored"),
+        # Прогона, отвечающего за коммит, нет: откат на него мог бы так же отставать в метаданных.
+        (ReviewRunStatus.CANCELLED, "failure"),
+        (ReviewRunStatus.FAILED, "failure"),
+    ],
+)
+def test_a_late_delivery_of_a_superseded_push_starts_no_run(status_of_a: ReviewRunStatus, kind: str) -> None:
+    """Доставка A после B: прогона нет в любом случае, ответ зависит от последнего прогона A."""
     _, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_A), incremental=True)
     (run_a,) = uow.review_runs.added
     object.__setattr__(run_a, "status", status_of_a)
@@ -1117,10 +1126,25 @@ def test_a_late_delivery_of_a_superseded_push_is_ignored(status_of_a: ReviewRunS
 
     outcome, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_B), uow=uow, queue=queue, incremental=True)
 
-    assert outcome.kind == "ignored"
+    assert outcome.kind == kind
     assert [run.head_sha for run in uow.review_runs.added] == [HEAD_A, HEAD_B]
     assert len(queue.jobs) == 2
     assert merge_request_of(uow).head_sha == HEAD_B
+
+
+def test_a_lagging_rollback_to_a_cancelled_commit_is_retried() -> None:
+    """Force-push назад на A, а метаданные ещё показывают B: `ignored` потерял бы ревью A."""
+    _, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_A), incremental=True)
+    (run_a,) = uow.review_runs.added
+    object.__setattr__(run_a, "status", ReviewRunStatus.CANCELLED)
+    run_case("synchronize", vcs_meta=meta_at(HEAD_B), uow=uow, queue=queue, incremental=True)
+
+    outcome, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_B), uow=uow, queue=queue, incremental=True)
+    assert outcome.kind == "failure"
+
+    outcome, uow, _, queue = run_case(vcs_meta=meta_at(HEAD_A), uow=uow, queue=queue, incremental=True)
+    assert outcome.kind == "success"
+    assert [run.head_sha for run in uow.review_runs.added] == [HEAD_A, HEAD_B, HEAD_A]
 
 
 def test_lagging_metadata_fails_the_delivery_and_the_redelivery_starts_the_run() -> None:
