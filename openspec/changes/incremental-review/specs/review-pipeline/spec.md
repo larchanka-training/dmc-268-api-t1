@@ -7,7 +7,7 @@
 Обработчик задачи, полученной из очереди, SHALL провести прогон через
 последовательность состояний `queued → building_context → analysing →
 publishing → completed`, собрав промежуточный контекст и получив результат
-от `LlmGateway`. Прогон без денег (`review-billing`) и прогон с пустой областью ревью
+от `LlmGateway`. Прогон без денег (`review-billing`) и с пустой областью ревью
 (`incremental-review`) SHALL переходить из `building_context` прямо в `completed`, без анализа и
 публикации. Каждый переход SHALL записывать `last_progress_at` по
 текущим, а не по однажды снятым часам.

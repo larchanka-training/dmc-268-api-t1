@@ -771,13 +771,18 @@ def test_a_hunk_is_covered_only_while_the_reviewed_hunks_of_its_file_stay_intact
 
 
 def _finish_on(
-    journal: _Journal, start: Scope, *, shown: Sequence[Hunk] = (), rejected: Sequence[str] = ()
+    journal: _Journal,
+    start: Scope,
+    *,
+    shown: Sequence[Hunk] = (),
+    findings: Sequence[Finding] = (),
+    rejected: Sequence[str] = (),
 ) -> JournalChanges:
     """Прогон с областью `start` дошёл до `completed`: изменения считаются на свежих записях."""
     changes = journal_changes(
         with_fresh_entries(start, journal.entries()),
         shown=shown,
-        findings=(),
+        findings=findings,
         suppressed_finding_ids=(),
         rejected_paths=rejected,
         rules_unavailable=False,
@@ -886,5 +891,42 @@ def test_a_stronger_reason_of_another_run_outlives_a_weaker_own_one() -> None:
     journal.complete(hunks, findings=[_finding()], manual=True, run=UUID(int=4))
 
     _finish_on(journal, start, shown=hunks, rejected=["a.py"])
+
+    assert list(journal.reasons().values()) == [RecheckReason.FINDING]
+
+
+def test_entries_of_another_run_in_another_order_return_the_file_to_a_run_that_started_without_them() -> None:
+    """Прогон начинал без записей, а пока работал, другой записал hunk, которого в его диффе нет."""
+    authorize, route = _hunks(_diff("a.py", AUTHORIZE, ROUTE))
+    journal = _Journal()
+    start = journal.scope([route])
+    journal.complete([authorize, route], run=UUID(int=4))
+
+    _finish_on(journal, start)
+
+    assert journal.reasons() == {}
+
+
+def test_a_file_returned_to_scope_at_start_is_recorded_again() -> None:
+    """Файл вернулся в область до начала прогона: он показан целиком и пишется заново."""
+    authorize, route = _hunks(_diff("a.py", AUTHORIZE, ROUTE))
+    journal = _Journal()
+    journal.complete([authorize, route])
+    start = journal.scope([route])
+    assert start.reverted_files == {"a.py"}
+
+    _finish_on(journal, start, shown=start.hunks)
+
+    assert list(journal.reasons().values()) == [None]
+
+
+def test_a_stronger_own_reason_replaces_a_weaker_one_of_another_run() -> None:
+    hunks = _hunks(_diff("a.py", AUTHORIZE))
+    journal = _Journal()
+    journal.complete(hunks)
+    start = journal.scope(hunks, manual=True)
+    journal.complete(hunks, manual=True, run=UUID(int=4), rejected=["a.py"])
+
+    _finish_on(journal, start, shown=hunks, findings=[_finding()])
 
     assert list(journal.reasons().values()) == [RecheckReason.FINDING]
