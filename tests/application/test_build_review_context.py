@@ -509,3 +509,54 @@ def test_the_rule_share_is_counted_for_the_files_in_scope_only() -> None:
     )
 
     assert [h.file_path for h in result.hunks] == ["app/b.py"]
+
+
+# Секрет в строке после `@@`, в неизменённой и в добавленной строке; текстов файлов у VCS нет.
+_LEAKY_DIFF = (
+    "diff --git a/app/b.py b/app/b.py\n--- a/app/b.py\n+++ b/app/b.py\n"
+    f"@@ -20,2 +20,3 @@ KEY = '{_GHP}'\n token = '{_GHP}'\n+new = '{_GHP}'\n z = 3\n"
+)
+
+
+def test_with_a_journal_an_unexpanded_file_hides_secrets_of_unchanged_lines() -> None:
+    """Расширить файл может не выйти (бюджет ушёл на сегменты нового, нет текста) - маска та же."""
+    shown = _shown_text(_build_scoped(FakeVcs(diff=_LEAKY_DIFF), _Journal()))
+
+    assert shown.count(_GHP) == 1 and f"+new = '{_GHP}'" in shown
+    assert f" token = '{REDACTED}'" in shown and "@@ -20,2 +20,3 @@\n" in shown
+
+
+@pytest.mark.parametrize("part", ["scopes", "imports"])
+def test_with_a_journal_the_ast_hides_secrets(part: str) -> None:
+    """AST - неизменённые строки файла: у частично покрытого он идёт в пакет вместо файла целиком."""
+    outline = FileOutline(
+        definitions=(Definition(DefinitionKind.FUNCTION, "connect", f"def connect(token='{_GHP}')", 1, 23),),
+        imports=(f"from x import y  # {_GHP}",),
+    )
+    diff = TWO_HUNKS
+    first = parse_diff(diff)[0].hunks[0]
+
+    result = build_review_context(
+        JOB, diff, vcs=FakeVcs(diff=diff, files={("app/repo.py", HEAD): TWO_HUNKS_SOURCE}),
+        extractor=FakeExtractor(outlines={TWO_HUNKS_SOURCE: outline}), cache=FakeCache(), limits=LIMITS,
+        review_run_id=JOB.review_run_id, now=NOW, new_id=lambda: UUID(int=9), journal=_Journal(first).source(),
+    )
+
+    [block] = [item[part] for item in result.payload.body["ast"] if part in item]
+    assert REDACTED in block and _GHP not in block
+
+
+def test_without_a_journal_unexpanded_hunks_and_the_ast_go_as_they_are() -> None:
+    """Без флага пакет прежний, побайтно."""
+    outline = FileOutline(definitions=(), imports=(f"import x  # {_GHP}",))
+    big = SOURCE + "# комментарий\n" * 1_000
+    diff = _LEAKY_DIFF + _file_diff("app/repo.py")
+
+    result = _build(
+        FakeVcs(diff=diff, files={("app/repo.py", HEAD): big}),
+        FakeExtractor(outlines={big: outline}),
+        limits=replace(LIMITS, ast_max_file_bytes=100_000),
+    )
+
+    assert f"@@ KEY = '{_GHP}'\n token = '{_GHP}'" in result.payload.body["diff"][0]["hunk"]
+    assert _GHP in result.payload.body["ast"][0]["imports"]

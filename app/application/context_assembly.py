@@ -242,8 +242,9 @@ def assemble_context(
     for parsed, hunks in to_show:
         safe_path = safe_paths[parsed.file_path]
         for hunk in hunks:
-            # Частично покрытый файл не расширяется, и маску вида его hunk получает здесь.
-            text = mask_unchanged(hunk.text) if parsed.file_path in partly_covered else hunk.text
+            # С областью любой hunk может уйти без вида (покрытый сосед, бюджет), а рядом - AST того же
+            # файла: маску вида неизменённые строки получают сразу.
+            text = mask_unchanged(hunk.text) if scope is not None else hunk.text
             # Обезвреживание текст не укорачивает, а символ стоит в пакете не меньше байта:
             # ханк длиннее остатка не поместится. Отбрасываем его до `sanitize`, которая
             # раздувает управляющие символы в 8 раз и выводила воркер за память (#328).
@@ -297,13 +298,15 @@ def assemble_context(
                 whole.add(parsed.file_path)
     # Файл целиком виден модели весь: AST для него не нужен.
     ast_files = [a for a in asts if a.path in shown_by_file and a.path not in whole]
+    # AST - тоже неизменённые строки файла.
+    mask = redact_secrets if scope is not None else str
     for file_ast in ast_files:
         scopes = select_scopes(file_ast.outline, touched_lines(shown_by_file[file_ast.path]))
         if scopes:
-            _take_ast(budget, body, omitted, file_ast, "scopes", _render_scopes(scopes))
+            _take_ast(budget, body, omitted, file_ast, "scopes", mask(_render_scopes(scopes)))
     for file_ast in ast_files:
         if file_ast.outline.imports:
-            _take_ast(budget, body, omitted, file_ast, "imports", "\n".join(file_ast.outline.imports))
+            _take_ast(budget, body, omitted, file_ast, "imports", mask("\n".join(file_ast.outline.imports)))
 
     surrounding = False
     for parsed, hunks, source in complete:
