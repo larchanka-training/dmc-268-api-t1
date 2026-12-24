@@ -1,6 +1,7 @@
 """Сводка ревью: какие файлы проверены и какие риски нашлись (#279)."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -231,3 +232,15 @@ def test_open_blocking_threads_are_named_under_any_summary() -> None:
     )
 
     assert "**Открытые замечания:** в этом PR остаются незакрытые треды уровня high и выше: 2" in body
+
+
+def test_a_repeated_hunk_is_not_covered_by_one_entry() -> None:
+    """Копия прошла бы по записи оригинала: непоказанная остаётся непроверенной."""
+    first = Hunk("a.py", 0, 0, 1, 1, frozenset({1}), text="@@ -0,0 +1 @@\n+x")
+    second = replace(first, new_start=9, changed_new_lines=frozenset({9}), text="@@ -0,0 +9 @@\n+x")
+    scope = review_scope((first, second), (_entry(first),), "config")
+    file = ParsedFile(file_path="a.py", hunks=(first, second))
+
+    coverage = review_coverage((file,), (first,), max_file_bytes=262_144, scope=scope)
+
+    assert (coverage.partial, coverage.reviewed) == (("a.py",), ())
