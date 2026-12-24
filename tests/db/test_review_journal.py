@@ -658,14 +658,15 @@ def test_the_summary_names_open_blocking_threads(pr: _Pr, monkeypatch: pytest.Mo
     pr.review(TWO_FILES, finding_json("a.py", 2, "дыра", severity="critical"))
     pr.vcs.thread_states = {root: ReviewThreadState(resolved=False, line=None) for root in _roots(pr)}
 
-    clean = {"problem": "Критичных проблем не обнаружено.", "positives": ["Исправление точечное."], "effort": "Мерж без доработки."}
+    texts = ("Критичных проблем не обнаружено.", "Исправление точечное.", "Мерж без доработки.")
+    clean = {"problem": texts[0], "positives": [texts[1]], "effort": texts[2]}
     monkeypatch.setattr(llm_fakes, "SUMMARY", clean)
     pr.review(_one("a.py") + _one("b.py", "changed"))
 
     body = pr.vcs.publications[-1][0]
     assert "остаются незакрытые треды уровня critical и выше: 1" in body
     assert "В новых изменениях замечаний нет." in body
-    assert not any(text in body for text in [*clean["positives"], clean["problem"], clean["effort"]])
+    assert not any(text in body for text in texts)
 
 
 @pytest.mark.parametrize("open_thread", [True, False])
