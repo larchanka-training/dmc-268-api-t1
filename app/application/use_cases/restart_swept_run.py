@@ -2,11 +2,14 @@
 
 Новый прогон — на тот же head-коммит, с тем же `trigger` и один на head: предел — единственный
 `failed` на head, сам выметенный (D1 change `restart-swept-review`). Проверки — от дешёвого к
-дорогому: сначала запись репозитория и база, потом свежие метаданные PR у GitHub. Демо-репозиторий
-и репозиторий без установки приложения отсеивает вызывающий: номера установки у них нет.
+дорогому: сначала запись репозитория и база, потом свежие метаданные PR у GitHub. Исключение —
+предел у прогона по вебхуку: он сверяется после фильтра веток, потому что check паузы нужен PR и
+без попытки. Демо-репозиторий и репозиторий без установки приложения отсеивает вызывающий: номера
+установки у них нет.
 
-Пауза авторевью и `branch_filter` касаются только прогона по вебхуку, как при запуске. Запись и
-постановка — общий с вебхуком и ручным запуском `start_review_run`.
+Пауза авторевью и `branch_filter` касаются только прогона по вебхуку, как при запуске. Если PR
+увели из фильтра, а в его записи ещё прежняя ветка, вместо перезапуска ставится check паузы.
+Запись и постановка — общий с вебхуком и ручным запуском `start_review_run`.
 """
 
 import logging
@@ -19,7 +22,12 @@ from app.application.ports.job_queue import JobQueue
 from app.application.ports.run_outcome import NO_RUN_OUTCOME, RunOutcomeRecorder
 from app.application.ports.unit_of_work import UnitOfWork
 from app.application.ports.vcs_gateway import VcsGateway
-from app.application.use_cases.start_review_run import RunLaunch, start_review_run
+from app.application.review_pipeline import block_head_of_failed_run
+from app.application.use_cases.start_review_run import (
+    RunLaunch,
+    start_review_run,
+    upsert_merge_request,
+)
 from app.domain.entities import PRMetadata, Repository, ReviewJob, ReviewRun
 from app.domain.enums import MergeRequestState, TriggerSource
 from app.domain.glob import branch_selected
@@ -124,13 +132,27 @@ def _restart(
         latest = work.review_runs.find_latest(run.merge_request_id, run.head_sha)
         failed = work.review_runs.count_failed(run.merge_request_id, run.head_sha)
         merge_request = work.merge_requests.get(run.merge_request_id)
-    if merge_request is None or latest is None or latest.id != run.id or failed != 1:
+    if merge_request is None or latest is None or latest.id != run.id:
+        return RestartOutcome.CONTINUE
+    attempt_spent = failed != 1
+    if attempt_spent and not by_webhook:
         return RestartOutcome.CONTINUE
 
     metadata = vcs.fetch_pr_metadata(repository.full_name, merge_request.number, installation_id)
-    if not _still_needed(run, metadata) or (
-        by_webhook and not branch_selected(metadata.target_branch, repository.branch_filter)
-    ):
+    if not _still_needed(run, metadata):
+        return RestartOutcome.CONTINUE
+    launch = RunLaunch(
+        trigger=run.trigger,
+        action=RESTART_ACTION,
+        pr_number=merge_request.number,
+        head_sha=run.head_sha,
+        installation_id=installation_id,
+        repository_full_name=repository.full_name,
+        repository_provider_id=repository.provider_id,
+    )
+    if by_webhook and not branch_selected(metadata.target_branch, repository.branch_filter):
+        return _pause_filtered_head(uow, vcs, run, launch, metadata, now=now, new_id=new_id)
+    if attempt_spent:
         return RestartOutcome.CONTINUE
 
     def newer_run(work: UnitOfWork, merge_request_id: UUID, head_sha: str) -> ReviewRun | None:
@@ -143,15 +165,7 @@ def _restart(
         _RestartQueue(queue),
         vcs,
         repository,
-        RunLaunch(
-            trigger=run.trigger,
-            action=RESTART_ACTION,
-            pr_number=merge_request.number,
-            head_sha=run.head_sha,
-            installation_id=installation_id,
-            repository_full_name=repository.full_name,
-            repository_provider_id=repository.provider_id,
-        ),
+        launch,
         metadata,
         find_duplicate=newer_run,
         now=lambda: now,
@@ -168,6 +182,48 @@ def _restart(
     if start.kind == "success":
         logger.info("выметенный прогон перезапущен", extra=extra)
     return RestartOutcome.CONTINUE
+
+
+def _pause_filtered_head(
+    uow: UnitOfWork,
+    vcs: VcsGateway,
+    run: ReviewRun,
+    launch: RunLaunch,
+    metadata: PRMetadata,
+    *,
+    now: datetime,
+    new_id: Callable[[], UUID],
+) -> RestartOutcome:
+    """PR вне `branch_filter`: перезапуска нет, на head — check паузы.
+
+    Gate очистки выставлен по ветке из записи PR. Если PR увели из фильтра, а `edited` ещё не
+    обработан, это `failure`: свежая ветка записывается, и gate выставляется заново. Более
+    поздний прогон на head (ручной запуск, вебхук) отвечает за head сам: ни запись, ни gate
+    не трогаем.
+    """
+    with uow as work:
+        merge_request = work.merge_requests.get(run.merge_request_id)
+        latest = work.review_runs.find_latest(run.merge_request_id, run.head_sha)
+        if (
+            merge_request is None
+            or merge_request.target_branch == metadata.target_branch
+            or latest is None
+            or latest.id != run.id
+        ):
+            return RestartOutcome.CONTINUE
+        upsert_merge_request(
+            work, merge_request.repository_id, merge_request, launch, metadata, now, new_id
+        )
+        work.commit()
+    github_up = block_head_of_failed_run(
+        uow,
+        vcs,
+        run_id=run.id,
+        head_sha=run.head_sha,
+        repository_full_name=launch.repository_full_name,
+        installation_id=launch.installation_id,
+    )
+    return RestartOutcome.CONTINUE if github_up else RestartOutcome.GITHUB_DOWN
 
 
 def _still_needed(run: ReviewRun, metadata: PRMetadata) -> bool:

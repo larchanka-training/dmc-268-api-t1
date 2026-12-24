@@ -11,6 +11,7 @@ import pytest
 
 from app.application.merge_gate_publish import (
     AUTO_REVIEW_OFF_CHECK,
+    BRANCH_FILTERED_CHECK,
     build_failed_review_check,
     build_in_progress_check,
 )
@@ -629,7 +630,7 @@ def _not_installed() -> _Restart:
             lambda: _with_another_run(ReviewRunStatus.QUEUED, timedelta(minutes=1)), False, id="superseded"
         ),
         pytest.param(
-            lambda: _with_another_run(ReviewRunStatus.FAILED, timedelta(hours=2)), False, id="failed-before"
+            lambda: _with_another_run(ReviewRunStatus.FAILED, timedelta(hours=2)), True, id="failed-before"
         ),
         pytest.param(lambda: _with_metadata(state=MergeRequestState.CLOSED), True, id="closed"),
         pytest.param(lambda: _with_metadata(state=MergeRequestState.MERGED), True, id="merged"),
@@ -642,7 +643,8 @@ def _not_installed() -> _Restart:
 def test_a_swept_run_is_not_restarted_when_the_review_is_not_needed(
     build: Callable[[], _Restart], asks_github: bool
 ) -> None:
-    """Условия из базы проверяются до запроса метаданных у GitHub."""
+    """Условия из базы проверяются до запроса метаданных у GitHub, кроме предела попыток у прогона
+    по вебхуку: и без попытки PR вне фильтра ждёт check паузы."""
     case = build()
 
     assert case.sweep() == 1
@@ -651,6 +653,103 @@ def test_a_swept_run_is_not_restarted_when_the_review_is_not_needed(
     assert case.restarts() == []
     assert case.queue.jobs == []
     assert case.metadata_calls == ([7] if asks_github else [])
+
+
+def _retargeted_out_of_the_filter(**fields: object) -> _Restart:
+    """PR увели из `develop` в `main`, а `edited` ещё не обработан: в записи PR прежняя ветка."""
+    case = _Restart(repository=replace(a_repository(), branch_filter=("develop",)), **fields)  # type: ignore[arg-type]
+    case.vcs.meta = replace(case.vcs.meta, target_branch="main")
+    return case
+
+
+def _stored_branch(case: _Restart) -> str:
+    merge_request = case.uow.merge_requests.get(UUID(int=99))
+    assert merge_request is not None
+    return merge_request.target_branch
+
+
+def test_a_pull_request_retargeted_out_of_the_filter_gets_the_pause_check() -> None:
+    """Gate по прежней ветке — `failure`: без свежей ветки PR остался бы заблокирован."""
+    case = _retargeted_out_of_the_filter()
+
+    assert case.sweep() == 1
+
+    assert case.restarts() == []
+    assert case.queue.jobs == []
+    assert _stored_branch(case) == "main"
+    assert case.conclusions == [FAILED_CHECK, BRANCH_FILTERED_CHECK]
+
+
+def test_a_retargeted_pull_request_gets_the_pause_check_after_the_attempt_is_spent() -> None:
+    """Попытка на head израсходована: перезапуска не было бы и в фильтре, а пауза нужна."""
+    case = _retargeted_out_of_the_filter()
+    case.add(ReviewRunStatus.FAILED, timedelta(hours=2), id=SECOND)
+
+    assert case.sweep() == 1
+
+    assert case.restarts() == []
+    assert case.queue.jobs == []
+    assert _stored_branch(case) == "main"
+    assert case.conclusions == [FAILED_CHECK, BRANCH_FILTERED_CHECK]
+
+
+def test_a_second_failure_inside_the_filter_keeps_the_head_blocked() -> None:
+    case = _with_another_run(ReviewRunStatus.FAILED, timedelta(hours=2))
+
+    assert case.sweep() == 1
+
+    assert case.restarts() == []
+    assert case.conclusions == [FAILED_CHECK]
+
+
+def test_a_manual_run_with_the_attempt_spent_does_not_ask_github() -> None:
+    case = _Restart(trigger=TriggerSource.MANUAL)
+    case.add(ReviewRunStatus.FAILED, timedelta(hours=2), id=SECOND, trigger=TriggerSource.MANUAL)
+
+    assert case.sweep() == 1
+
+    assert case.restarts() == []
+    assert case.metadata_calls == []
+
+
+def test_a_stored_branch_outside_the_filter_sets_the_pause_check_once() -> None:
+    case = _with_repository(branch_filter=("main",))
+
+    assert case.sweep() == 1
+
+    assert case.conclusions == [BRANCH_FILTERED_CHECK]
+
+
+def test_a_manual_run_started_meanwhile_keeps_the_head_of_a_retargeted_pull_request() -> None:
+    """Пока GitHub отдавал метаданные, PR запустили вручную: за head отвечает тот прогон."""
+    vcs = _RacingVcs()
+    case = _retargeted_out_of_the_filter(vcs=vcs)
+
+    def someone_starts() -> None:
+        case.add(ReviewRunStatus.QUEUED, timedelta(0), id=UUID(int=3), trigger=TriggerSource.MANUAL)
+
+    vcs.during_metadata = someone_starts
+
+    assert case.sweep() == 1
+
+    assert case.restarts() == []
+    assert _stored_branch(case) == "develop"
+    assert case.conclusions == [FAILED_CHECK]
+
+
+def test_github_down_on_the_pause_check_stops_github_for_the_rest_of_the_pass() -> None:
+    case = _retargeted_out_of_the_filter(runs=2)
+
+    def github_goes_down() -> None:
+        case.vcs.check_error = VcsTransientError("вторичный лимит")
+
+    case.vcs.during_first_check = github_goes_down
+
+    assert case.sweep() == 2
+
+    assert [case.status(FIRST), case.status(SECOND)] == [ReviewRunStatus.FAILED] * 2
+    assert case.metadata_calls == [7]
+    assert case.installations.calls == ["repository_installation_id"]
 
 
 def test_a_run_another_sweep_has_failed_is_not_restarted(monkeypatch: pytest.MonkeyPatch) -> None:
