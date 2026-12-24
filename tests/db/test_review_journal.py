@@ -16,11 +16,11 @@ from uuid import UUID
 import pytest
 from pydantic import BaseModel
 
+from app.application import review_pipeline
 from app.application.context_assembly import ContextLimits
 from app.application.llm_review import LlmLimits
 from app.application.merge_gate_publish import build_merge_gate_check
 from app.application.ports.llm_gateway import LlmRequest, LlmResponse
-from app.application import review_pipeline
 from app.application.ports.unit_of_work import UnitOfWork
 from app.application.ports.vcs_review import (
     PullRequestReviewPublication,
@@ -665,7 +665,7 @@ def test_the_summary_names_open_blocking_threads(pr: _Pr, monkeypatch: pytest.Mo
     body = pr.vcs.publications[-1][0]
     assert "остаются незакрытые треды уровня critical и выше: 1" in body
     assert "В новых изменениях замечаний нет." in body
-    assert not any(text in body for text in clean["positives"] + [clean["problem"], clean["effort"]])
+    assert not any(text in body for text in [*clean["positives"], clean["problem"], clean["effort"]])
 
 
 @pytest.mark.parametrize("open_thread", [True, False])
