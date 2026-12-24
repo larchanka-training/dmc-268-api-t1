@@ -1155,3 +1155,23 @@ def test_a_failed_head_check_is_not_counted_by_the_breaker(rsa_key_pair: RsaKeyP
     with pytest.raises(VcsOutageError):
         gateway.fetch_pr_metadata("owner/repo", 6, INSTALLATION_ID)
     assert breaker.retry_after() is not None
+
+
+def test_a_failed_head_check_as_a_probe_does_not_reopen_the_breaker(rsa_key_pair: RsaKeyPair) -> None:
+    """Пауза вышла, и первой уходит сверка head: её отказ паузу не удваивает, следующий
+    обязательный запрос остаётся пробным; ответ на сверку замыкает breaker."""
+    clock = _Clock()
+    seen: list[httpx.Request] = []
+    # 1 запрос: три 502 размыкают; сверка после паузы - ещё три; дальше ответ.
+    gateway = _guarded(
+        rsa_key_pair, responding([502] * 6 + [200], httpx.Response(200, json=PR_JSON), seen), clock
+    )
+    with pytest.raises(VcsOutageError):
+        _metadata(gateway)
+    clock.now = 61.0
+
+    with pytest.raises(VcsOutageError):
+        gateway.fetch_pr_metadata("owner/repo", 6, INSTALLATION_ID, best_effort=True)
+
+    assert _metadata(gateway) == EXPECTED_METADATA
+    assert len(seen) == 7
