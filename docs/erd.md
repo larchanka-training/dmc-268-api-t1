@@ -150,7 +150,7 @@ erDiagram
     reviewed_hunks {
         uuid merge_request_id FK
         text path "путь файла в PR diff"
-        text hunk_digest "SHA-256 строк hunk'а без заголовка @@"
+        text hunk_digest "SHA-256 начала старой стороны и строк hunk'а"
         text config_digest "SHA-256 промптов, правил, схемы пакета и цепочки моделей"
         int_array positions "номера вхождений дайджеста среди hunk'ов файла в PR diff, с нуля"
         recheck_reason recheck_reason "rules_unavailable, rules_budget, finding, rejected; NULL — hunk покрыт"

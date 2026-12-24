@@ -4,6 +4,7 @@
 чистым функциям: область → показанные hunk'и → изменения журнала → следующая область.
 """
 
+import difflib
 import random
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
@@ -70,7 +71,6 @@ def _new_file(lines: Sequence[str], path: str = "new.py", *, newline_at_end: boo
 AUTHORIZE = "@@ -1,2 +1,3 @@\n def delete(u):\n+    authorize(u)\n     drop(u)"
 ROUTE = "@@ -20,2 +21,3 @@\n app = App()\n+app.route('/x', delete)\n run()"
 HELPER = "@@ -40 +42,2 @@\n x = 1\n+y = 2"
-HELPER_COPY = HELPER.replace("-40 +42,2", "-60 +63,2")
 
 
 def _finding(path="a.py", line=2, *, side=DiffSide.NEW, severity=FindingSeverity.HIGH, number=100) -> Finding:
@@ -139,7 +139,7 @@ class _Journal:
 
 def test_shifting_lines_keeps_the_hunk_digest() -> None:
     [before] = _hunks(_diff("a.py", "@@ -1,2 +1,3 @@\n x\n+y\n z"))
-    [after] = _hunks(_diff("a.py", "@@ -11,2 +14,3 @@ def f():\n x\n+y\n z"))
+    [after] = _hunks(_diff("a.py", "@@ -1,2 +14,3 @@ def f():\n x\n+y\n z"))
 
     assert hunk_digest(before) == hunk_digest(after)
 
@@ -152,6 +152,69 @@ def test_any_byte_of_a_line_or_its_marker_changes_the_digest(changed: str) -> No
     [after] = _hunks(_diff("a.sh", changed))
 
     assert hunk_digest(before) != hunk_digest(after)
+
+
+def _real_diff(path: str, base: Sequence[str], head: Sequence[str]) -> list[Hunk]:
+    """PR diff с тремя строками контекста, как у git: hunk'и строит `difflib`, разбирает `parse_diff`."""
+    body = list(difflib.unified_diff(base, head, lineterm=""))[2:]
+    return _hunks(_diff(path, "\n".join(body)))
+
+
+def _buckets(*public: str) -> list[str]:
+    """Бакеты с одинаковыми телами; `public = true` - посередине названных."""
+    lines: list[str] = []
+    for name in ("assets", "customer_data"):
+        access = ["  public = true"] if name in public else []
+        lines += [f'bucket "{name}" {{', "  a = 1", "  b = 2", "  c = 3", *access, "  d = 4", "  e = 5", "  f = 6", "}"]
+    return lines
+
+
+def _body(hunk: Hunk) -> str:
+    return hunk.text.partition("\n")[2]
+
+
+def test_a_block_moved_to_another_place_with_the_same_context_is_reviewed_again() -> None:
+    [assets] = _real_diff("main.tf", _buckets(), _buckets("assets"))
+    [customers] = moved = _real_diff("main.tf", _buckets(), _buckets("customer_data"))
+    assert _body(assets) == _body(customers), "отличается только место"
+    journal = _Journal()
+    journal.complete([assets])
+
+    scope = journal.scope(moved)
+
+    assert (scope.hunks, scope.covered) == ((customers,), ())
+
+
+def test_a_moved_away_check_returns_the_file_even_when_the_order_is_unchanged() -> None:
+    def source(guarded: str) -> list[str]:
+        lines: list[str] = []
+        for name in ("delete", "purge"):
+            guard = ["    authorize(u)"] if name == guarded else []
+            lines += [f"def {name}(u):", "    a = 1", "    b = 2", "    c = 3", *guard, "    d = 4", "    e = 5",
+                      "    f = 6", ""]
+        # Разделитель не даёт hunk'у с `route()` склеиться с изменением в функции.
+        return [*lines, *(f"x{n} = {n}" for n in range(8)), "app = App()", "run()"]
+
+    base = source("")
+    before = _real_diff("a.py", base, [*source("delete"), "route()"])
+    after = _real_diff("a.py", base, [*source("purge"), "route()"])
+    assert [_body(h) for h in before] == [_body(h) for h in after]
+    journal = _Journal()
+    journal.complete(before)
+
+    assert journal.scope(after).hunks == tuple(after)
+
+
+def test_lines_added_to_the_base_above_a_hunk_return_it() -> None:
+    base = _buckets()
+    before = _real_diff("main.tf", base, _buckets("assets"))
+    header = ["terraform {", "}", ""]
+    after = _real_diff("main.tf", [*header, *base], [*header, *_buckets("assets")])
+    assert [_body(h) for h in before] == [_body(h) for h in after]
+    journal = _Journal()
+    journal.complete(before)
+
+    assert journal.scope(after).hunks == tuple(after)
 
 
 def test_the_digest_is_taken_from_the_diff_hunk_not_from_the_expanded_window() -> None:
@@ -393,27 +456,41 @@ def test_an_empty_diff_keeps_no_entry() -> None:
     assert (changes.diff_files, changes.upserts, journal.entries()) == (frozenset(), (), [])
 
 
-def test_a_copied_block_is_in_scope_and_has_one_entry_with_both_positions() -> None:
-    journal = _Journal()
-    [original] = _hunks(_diff("a.py", HELPER))
-    journal.complete([original])
-    copies = _hunks(_diff("a.py", HELPER, HELPER_COPY), _diff("b.py", HELPER))
+def _segments(*functions: list[str]) -> tuple[Hunk, ...]:
+    """Сегменты нового файла: у всех нет старой стороны, поэтому одинаковые дают один дайджест."""
+    return split_segments(_new_file([line for function in functions for line in function])).hunks
 
-    assert journal.scope(copies).hunks == tuple(copies), "в другом файле - другой путь и своя запись"
+
+def test_a_copied_segment_is_in_scope_and_has_one_entry_with_both_positions() -> None:
+    a, b = _function("a", 40), _function("b", 50)
+    journal = _Journal()
+    journal.complete(_segments(a, b))
+    copies = _segments(a, b, a)
+
+    assert journal.scope(copies).hunks == (copies[0], copies[2])
     journal.complete(copies)
 
-    assert [(e.path, e.positions) for e in journal.entries()] == [("a.py", (0, 1)), ("b.py", (0,))]
-    assert journal.scope(copies).hunks == tuple(copies[:2]), "повторяющийся не покрыт и после записи"
+    assert sorted(e.positions for e in journal.entries()) == [(0, 2), (1,)]
+    assert journal.scope(copies).hunks == (copies[0], copies[2]), "повторяющийся не покрыт и после записи"
 
 
-@pytest.mark.parametrize("left", [(HELPER, ROUTE), (ROUTE,)], ids=["одна копия", "обе"])
-def test_removing_copies_of_a_repeated_hunk_returns_the_file(left: tuple[str, ...]) -> None:
+def test_a_copied_block_of_an_existing_file_puts_only_the_copy_in_scope() -> None:
     journal = _Journal()
-    journal.complete(_hunks(_diff("a.py", HELPER, HELPER_COPY, ROUTE.replace("-20 +21", "-80 +84"))))
+    journal.complete(_hunks(_diff("a.py", HELPER)))
+    both = _hunks(_diff("a.py", HELPER, HELPER.replace("-40 +42,2", "-60 +63,2")))
 
-    after = _hunks(_diff("a.py", *left))
+    assert journal.scope(both).hunks == (both[1],)
 
-    assert journal.scope(after).hunks == tuple(after)
+
+@pytest.mark.parametrize("copies_left", [1, 0], ids=["одна копия", "обе убраны"])
+def test_removing_copies_of_a_repeated_segment_returns_the_file(copies_left: int) -> None:
+    a, b, c = _function("a", 40), _function("b", 50), _function("c", 40)
+    journal = _Journal()
+    journal.complete(_segments(a, a, b, c))
+
+    after = _segments(*[a] * copies_left, b, c)
+
+    assert journal.scope(after).hunks == after
 
 
 def test_reordered_segments_return_the_file() -> None:
@@ -429,15 +506,16 @@ def test_reordered_segments_return_the_file() -> None:
 
 @pytest.mark.parametrize("copy_shown", [True, False], ids=["копия с находкой", "копия отложена"])
 def test_a_copy_left_alone_is_not_covered_by_the_entry_of_the_original(copy_shown: bool) -> None:
+    a, b = _function("a", 40), _function("b", 50)
     journal = _Journal()
-    journal.complete(_hunks(_diff("a.py", HELPER)))
-    both = _hunks(_diff("a.py", HELPER, HELPER_COPY))
-    shown = both if copy_shown else []
-    journal.complete(both, shown=shown, findings=[_finding(line=63)] if copy_shown else [])
+    journal.complete(_segments(a, b))
+    both = _segments(a, b, a)
+    finding = _finding(path="new.py", line=both[2].new_start)
+    journal.complete(both, shown=both if copy_shown else [], findings=[finding] if copy_shown else [])
 
-    [copy] = left = _hunks(_diff("a.py", HELPER_COPY))
+    left = _segments(b, a)
 
-    assert journal.scope(left).hunks == (copy,)
+    assert journal.scope(left).hunks == left
 
 
 def test_a_new_hunk_above_reviewed_ones_only_moves_their_positions() -> None:
@@ -458,7 +536,7 @@ def test_a_new_hunk_above_reviewed_ones_only_moves_their_positions() -> None:
     assert journal.scope(after).hunks == (after[0],)
 
 
-def test_a_manual_run_takes_the_whole_diff_and_still_reports_reverted_and_gone_files() -> None:
+def test_a_manual_run_takes_the_whole_diff_and_still_reports_reverted_and_diff_files() -> None:
     journal = _Journal()
     journal.complete(_hunks(_diff("a.py", AUTHORIZE, ROUTE), _diff("b.py", HELPER)))
     after = _hunks(_diff("a.py", ROUTE))
@@ -491,6 +569,16 @@ def test_a_manual_run_keeps_the_entries_of_omitted_hunks() -> None:
 
 
 # --- находки и причины перепроверки -------------------------------------------------------------
+
+
+def test_a_refresh_of_an_omitted_hunk_keeps_its_recheck_reason() -> None:
+    journal = _Journal()
+    hunks = _hunks(_diff("a.py", AUTHORIZE))
+    journal.complete(hunks, findings=[_finding()])
+
+    journal.complete(hunks, shown=())
+
+    assert list(journal.reasons().values()) == [RecheckReason.FINDING]
 
 
 def test_a_finding_belongs_to_the_hunk_of_its_side_and_line() -> None:
@@ -629,12 +717,17 @@ def _edit(rng: random.Random, tokens: list[str], history: list[list[str]]) -> li
 
 @pytest.mark.parametrize("seed", range(40))
 def test_a_hunk_is_covered_only_while_the_reviewed_hunks_of_its_file_stay_intact(seed: int) -> None:
-    """Эталон - список проверенных дайджестов файла в порядке PR diff, без номеров и записей."""
+    """Эталон - проверенные дайджесты файла в порядке PR diff и итог их последнего показа.
+
+    Начало старой стороны у всех hunk'ов нулевое, как у сегментов: копии и перестановки видны
+    только по порядку.
+    """
     rng = random.Random(seed)
     journal = _Journal()
     files: dict[str, list[str]] = {"a.py": ["a", "b"], "b.py": ["a"]}
     history: list[list[str]] = []
     reviewed: dict[str, list[str]] = {}
+    clean: dict[tuple[str, str], bool] = {}
     covered_total = 0
     for _ in range(40):
         path = rng.choice(["a.py", "a.py", "b.py"])
@@ -642,7 +735,7 @@ def test_a_hunk_is_covered_only_while_the_reviewed_hunks_of_its_file_stay_intact
         files[path] = _edit(rng, files[path], history)
         hunks = _hunks(
             *(
-                _diff(name, *(f"@@ -{n * 10},0 +{n * 10},1 @@\n+{token}" for n, token in enumerate(tokens, 1)))
+                _diff(name, *(f"@@ -0,0 +{n * 10},1 @@\n+{token}" for n, token in enumerate(tokens, 1)))
                 for name, tokens in files.items()
                 if tokens
             )
@@ -654,12 +747,16 @@ def test_a_hunk_is_covered_only_while_the_reviewed_hunks_of_its_file_stay_intact
             assert digest in reviewed.get(hunk.file_path, []), "эти байты показаны в completed прогоне"
             assert _is_subsequence(reviewed[hunk.file_path], current[hunk.file_path])
             assert current[hunk.file_path].count(digest) == 1
+            assert clean[hunk.file_path, digest], "последний показ - без находок"
         covered_total += len(scope.covered)
         if rng.random() < 0.2:
             continue  # прогон не `completed`: журнал не меняется
         shown = [h for h in scope.hunks if rng.random() < 0.7]
-        journal.complete(hunks, shown=shown)
+        found = [h for h in shown if rng.random() < 0.2]
+        journal.complete(hunks, shown=shown, findings=[_finding(h.file_path, h.new_start) for h in found])
         sent = {(h.file_path, hunk_digest(h)) for h in shown}
+        clean.update(dict.fromkeys(sent, True))
+        clean.update(dict.fromkeys(((h.file_path, hunk_digest(h)) for h in found), False))
         for name, digests in current.items():
             known = reviewed.get(name, [])
             if not _is_subsequence(known, digests):
