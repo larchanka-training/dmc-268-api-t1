@@ -8,9 +8,14 @@ GitHub переносит тред на новую строку (`FakeGitHub.mov
 треду сверяет текущую строку треда с GitHub.
 """
 
+from collections.abc import Callable
+from dataclasses import dataclass
+
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
+from app.application.ports.llm_gateway import LlmRequest, LlmResponse
 from app.domain.enums import ReviewRunStatus
 from app.infrastructure.queue.rabbitmq import DLQ_NAME
 
@@ -134,3 +139,92 @@ def test_finding_on_a_line_the_commit_did_change_is_published_again(stack: Stack
     _review(stack, _push(stack, "e2" * 20, changed), "synchronize", _old(3))
 
     assert _comments(stack) == [[(PATH, 3)], [(PATH, 3)]]
+
+
+# --- вытеснение новым push (change `incremental-review`) ----------------------
+
+
+@dataclass
+class _PushingLlmGateway(ScriptedLlmGateway):
+    """Модель, пока которая думает над первым запросом, в PR пушат новые коммиты."""
+
+    push: Callable[[], None] | None = None
+
+    def complete[T: BaseModel](self, request: LlmRequest[T]) -> LlmResponse[T]:
+        if self.push is not None:
+            push, self.push = self.push, None
+            push()
+        return super().complete(request)
+
+
+def test_three_pushes_during_analysis_publish_only_the_last_head(stack: Stack) -> None:
+    """E2E-03: пока прогон первого коммита ждёт модель, приходят ещё два push. Приём прогоны не
+    отменяет, воркер отменяет оба прежних, ревью публикует только последний."""
+    stack.settings = stack.settings.model_copy(update={"incremental_review_enabled": True})
+    client = TestClient(stack.api())
+    heads = ("e1" * 20, "e2" * 20, "e3" * 20)
+    for parent, head in zip((BASE, *heads), heads, strict=False):
+        stack.github.commit(head, parent=parent)
+    run_ids: list[str] = []
+
+    def push(head: str, code: str, action: str) -> None:
+        response = deliver(client, _push(stack, head, code), action=action)
+        assert response.status_code == 202, response.text
+        run_ids.append(response.json()["id"])
+
+    def push_two_more() -> None:
+        push(heads[1], V2, "synchronize")
+        push(heads[2], V3, "synchronize")
+        # Приём прогон прежнего head не отменил.
+        assert stack.run(run_ids[0]).status is ReviewRunStatus.ANALYSING
+
+    push(heads[0], V1, "opened")
+    llm = _PushingLlmGateway(
+        [
+            review_response(_old(3)),
+            verification_response(("F1", "keep")),
+            review_response(_old(5)),
+            verification_response(("F1", "keep")),
+        ],
+        push=push_two_more,
+    )
+
+    stack.work(llm, 3)
+
+    assert [stack.run(run_id).status for run_id in run_ids] == [
+        ReviewRunStatus.CANCELLED,
+        ReviewRunStatus.CANCELLED,
+        ReviewRunStatus.COMPLETED,
+    ]
+    assert [review.commit_id for review in stack.github.reviews_of(PR)] == [heads[2]]
+    assert _comments(stack) == [[(PATH, 5)]]
+    assert len(llm.requests) == 4
+    assert stack.steps(run_ids[1]) == []
+    last = {check.head_sha: check.status for check in stack.github.check_runs}
+    assert last == {heads[0]: "completed", heads[2]: "completed"}
+    assert stack.queue_depth(DLQ_NAME) == 0
+
+
+def test_deliveries_of_two_pushes_in_reverse_order_keep_the_run_of_the_last_head(stack: Stack) -> None:
+    """Доставка B получила метаданные до push C, а прогон записала позже прогона C: приём C не
+    отменяет, воркер отменяет B, check run на head C ставит прогон C."""
+    stack.settings = stack.settings.model_copy(update={"incremental_review_enabled": True})
+    client = TestClient(stack.api())
+    head_b, head_c = "e1" * 20, "e2" * 20
+    stack.github.commit(head_b, parent=BASE)
+    stack.github.commit(head_c, parent=head_b)
+    response_c = deliver(client, _push(stack, head_c, V2), action="synchronize")
+    pull_c = stack.github.pulls[PR]
+    # Метаданные, прочитанные доставкой B до push C.
+    response_b = deliver(client, _push(stack, head_b, V1), action="synchronize")
+    stack.github.pulls[PR] = pull_c
+    assert (response_c.status_code, response_b.status_code) == (202, 202)
+    run_c, run_b = response_c.json()["id"], response_b.json()["id"]
+
+    stack.work(ScriptedLlmGateway([review_response(_old(5)), verification_response(("F1", "keep"))]), 2)
+
+    assert stack.run(run_c).status is ReviewRunStatus.COMPLETED
+    assert stack.run(run_b).status is ReviewRunStatus.CANCELLED
+    assert [review.commit_id for review in stack.github.reviews_of(PR)] == [head_c]
+    assert [(c.head_sha, c.conclusion) for c in stack.github.check_runs] == [(head_c, None), (head_c, "failure")]
+    assert stack.queue_depth(DLQ_NAME) == 0
