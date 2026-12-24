@@ -52,6 +52,7 @@ from app.domain.vcs_errors import VcsError
 from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 
 from ..conftest import requires_db
+from ..fakes import llm_gateway as llm_fakes
 from ..fakes.context import FakeCache, FakeExtractor
 from ..fakes.llm_gateway import (
     Scripted,
@@ -500,15 +501,19 @@ def test_a_superseded_run_with_an_empty_scope_is_cancelled(pr: _Pr) -> None:
 # --- сводка ----------------------------------------------------------------------------------
 
 
-def test_the_summary_names_open_blocking_threads(pr: _Pr) -> None:
+def test_the_summary_names_open_blocking_threads(pr: _Pr, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Находок в новых изменениях нет, а тред открыт: сводка модели, не видящей тред, не идёт в PR."""
     pr.review(TWO_FILES, finding_json("a.py", 2, "дыра", severity="critical"))
     pr.vcs.thread_states = {root: ReviewThreadState(resolved=False, line=None) for root in _roots(pr)}
 
+    clean = {"problem": "Критичных проблем не обнаружено.", "positives": ["Исправление точечное."], "effort": "Мерж без доработки."}
+    monkeypatch.setattr(llm_fakes, "SUMMARY", clean)
     pr.review(_one("a.py") + _one("b.py", "changed"))
 
     body = pr.vcs.publications[-1][0]
     assert "остаются незакрытые треды уровня critical и выше: 1" in body
-    assert "Критичных проблем" not in body
+    assert "В новых изменениях замечаний нет." in body
+    assert not any(text in body for text in clean["positives"] + [clean["problem"], clean["effort"]])
 
 
 @pytest.mark.parametrize("open_thread", [True, False])

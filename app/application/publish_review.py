@@ -115,7 +115,11 @@ def publish_review(
         ]
         if blocking:
             open_threads = (len(blocking), repository.min_severity)
-    summary = result.summary or _default_summary(findings, open_threads=open_threads is not None)
+    # Открытых тредов модель не видит: без новых находок её сводка («проблем нет») спорила бы с gate.
+    contradicts = not findings and open_threads is not None
+    summary = (None if contradicts else result.summary) or _default_summary(
+        findings, open_threads=open_threads is not None
+    )
     summary_body = format_summary_comment(
         summary.problem,
         summary.positives,
