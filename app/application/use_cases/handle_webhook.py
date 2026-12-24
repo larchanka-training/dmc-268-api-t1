@@ -238,7 +238,7 @@ def _stale_delivery(uow: UnitOfWork, repository: Repository, event: WebhookEvent
     known = latest is not None and latest.status not in RETRYABLE_STATUSES
     logger.info(
         "head доставки не совпал со свежим head PR",
-        extra={"pr_number": event.pr_number, "head_sha": event.head_sha, "has_run": known},
+        extra={"pr_number": event.pr_number, "head_sha": event.head_sha, "run_in_charge": known},
     )
     return WebhookOutcome(kind="ignored" if known else "failure")
 

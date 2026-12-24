@@ -264,7 +264,7 @@ def build_failed_review_check() -> MergeGateCheck:
     return MergeGateCheck(
         conclusion="failure",
         title="Ревью не удалось",
-        summary="Последнее ревью этого коммита упало. Мердж заблокирован до успешного ревью.",
+        summary="Ревью этого коммита отменено или упало. Мердж заблокирован до успешного ревью.",
     )
 
 
