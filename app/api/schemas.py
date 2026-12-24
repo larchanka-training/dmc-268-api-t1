@@ -186,7 +186,9 @@ class ReviewJob(AllFieldsResponse):
     rejected_findings: int = Field(
         ge=0, description="Сколько находок отброшено: привязка вне изменённых строк диффа."
     )
-    model: str | None = Field(default=None, description="Модель LLM, которая провела ревью; null до анализа.")
+    model: str | None = Field(default=None, description=(
+        "Модель LLM, которая провела ревью; null до анализа и у прогона, не вызывавшего модель."
+    ))
     tokens_used: int | None = Field(default=None, ge=0, description="Токенов LLM потрачено; null до анализа.")
     duration_seconds: float | None = Field(
         default=None, ge=0, description="Длительность прогона в секундах; null, пока прогон не завершён."

@@ -86,6 +86,9 @@ class Screening:
 
     kept: tuple[Finding, ...]
     rejected: int
+    # Пути диффа отклонённых кандидатов - для журнала (`incremental-review`). Без дублей принятых
+    # и без путей, которых нет среди показанных файлов.
+    rejected_paths: frozenset[str] = frozenset()
 
 
 def screen_findings(
@@ -108,6 +111,7 @@ def screen_findings(
     rules = {rule.name: rule for rule in shown_rules}
     accepted: list[Finding] = []
     rejected = 0
+    rejected_paths: set[str] = set()
     for candidate in candidates:
         path = paths.get(candidate.anchor.file_path, candidate.anchor.file_path)
         anchor = validate_anchor(replace(candidate.anchor, file_path=path), hunk_list)
@@ -115,6 +119,8 @@ def screen_findings(
         message = (_without_model_prefix(candidate.message) or "").strip()
         if not anchor.ok or not rule.ok or not message:
             rejected += 1
+            if path in paths:
+                rejected_paths.add(path)
             continue
         accepted.append(
             Finding(
@@ -132,7 +138,9 @@ def screen_findings(
             )
         )
     kept, duplicates = deduplicate(accepted)
-    return Screening(kept=tuple(kept), rejected=rejected + len(duplicates))
+    return Screening(
+        kept=tuple(kept), rejected=rejected + len(duplicates), rejected_paths=frozenset(rejected_paths)
+    )
 
 
 def _without_model_prefix(message: str) -> str | None:

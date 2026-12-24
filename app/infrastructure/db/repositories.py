@@ -8,6 +8,7 @@
 import datetime as dt
 from collections.abc import Collection, Sequence
 from decimal import Decimal
+from itertools import batched
 from typing import Any
 from uuid import UUID
 
@@ -54,6 +55,7 @@ from app.domain.entities import (
     PublishedComment,
     Repository,
     RepositorySettings,
+    ReviewedHunk,
     ReviewRun,
     ReviewRunListEntry,
     ReviewRunStep,
@@ -88,6 +90,7 @@ from app.infrastructure.db.models import (
     ProviderTokenRow,
     PublishedCommentRow,
     RepositoryRow,
+    ReviewedHunkRow,
     ReviewRunRow,
     ReviewRunStepRow,
     SessionRow,
@@ -232,6 +235,14 @@ class SqlAlchemyMergeRequestRepo:
     def get(self, merge_request_id: UUID) -> MergeRequest | None:
         row = self._session.get(MergeRequestRow, merge_request_id)
         return m.merge_request_to_domain(row) if row else None
+
+    def lock(self, merge_request_id: UUID) -> None:
+        # `FOR NO KEY UPDATE`: вставки, ссылающиеся на строку внешним ключом, не ждут.
+        self._session.execute(
+            select(MergeRequestRow.id)
+            .where(MergeRequestRow.id == merge_request_id)
+            .with_for_update(key_share=True)
+        )
 
     def find_by_number(self, repository_id: UUID, number: int) -> MergeRequest | None:
         row = self._session.scalars(
@@ -844,6 +855,77 @@ class SqlAlchemyFindingRepo:
         if row is None:
             raise LookupError(f"finding {finding_id} is not stored")
         row.covered_by_finding_id = covered_by_finding_id
+
+
+_REVIEWED_HUNKS_PER_STATEMENT = 1_000
+
+
+class SqlAlchemyReviewedHunkRepo:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def list_for_config(self, merge_request_id: UUID, config_digest: str) -> list[ReviewedHunk]:
+        rows = self._session.scalars(
+            select(ReviewedHunkRow)
+            .where(
+                ReviewedHunkRow.merge_request_id == merge_request_id,
+                ReviewedHunkRow.config_digest == config_digest,
+            )
+            .order_by(ReviewedHunkRow.path, ReviewedHunkRow.hunk_digest)
+            # Upsert пишет мимо карты объектов сессии: без этого повторное чтение вернуло бы прежнее.
+            .execution_options(populate_existing=True)
+        ).all()
+        return [m.reviewed_hunk_to_domain(row) for row in rows]
+
+    def upsert_many(self, entries: Sequence[ReviewedHunk]) -> None:
+        # Частями: у PostgreSQL не больше 65 535 параметров на запрос. Не executemany: повтор
+        # ключа внутри запроса должен остаться ошибкой, а не тихой перезаписью.
+        for chunk in batched(entries, _REVIEWED_HUNKS_PER_STATEMENT):
+            statement = pg_insert(ReviewedHunkRow).values(
+                [
+                    {
+                        "id": e.id,
+                        "merge_request_id": e.merge_request_id,
+                        "path": e.path,
+                        "hunk_digest": e.hunk_digest,
+                        "config_digest": e.config_digest,
+                        "positions": list(e.positions),
+                        "recheck_reason": e.recheck_reason,
+                        "review_run_id": e.review_run_id,
+                        "created_at": e.created_at,
+                        "updated_at": e.updated_at,
+                    }
+                    for e in chunk
+                ]
+            )
+            self._session.execute(
+                statement.on_conflict_do_update(
+                    constraint="uq_reviewed_hunks_key",
+                    set_={
+                        "positions": statement.excluded.positions,
+                        "recheck_reason": statement.excluded.recheck_reason,
+                        "review_run_id": statement.excluded.review_run_id,
+                        "updated_at": statement.excluded.updated_at,
+                    },
+                )
+            )
+
+    def delete_files(self, merge_request_id: UUID, config_digest: str, paths: Collection[str]) -> None:
+        self._session.execute(
+            delete(ReviewedHunkRow).where(
+                ReviewedHunkRow.merge_request_id == merge_request_id,
+                ReviewedHunkRow.config_digest == config_digest,
+                ReviewedHunkRow.path.in_(paths),
+            )
+        )
+
+    def delete_other_files(self, merge_request_id: UUID, keep_paths: Collection[str]) -> None:
+        self._session.execute(
+            delete(ReviewedHunkRow).where(
+                ReviewedHunkRow.merge_request_id == merge_request_id,
+                ReviewedHunkRow.path.not_in(keep_paths),
+            )
+        )
 
 
 class SqlAlchemyPublishedCommentRepo:

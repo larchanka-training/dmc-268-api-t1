@@ -15,6 +15,7 @@
 промах, поэтому префикс ключа — `v2`.
 """
 
+import hashlib
 import json
 import logging
 from datetime import datetime
@@ -74,6 +75,7 @@ def load_repo_rules(
         logger.info("правила %s@%s: %s — дефолтный фоллбэк", repo_full_name, base_sha, status)
         return RepoRules(status=status, fetched_at=fetched_at)
     rules, rejected = parse_rules_markdown(text)
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
     if not rules:
         # Итог разбора, а не довыборки: в кэше лежит текст, статус выводится из него.
         logger.info(
@@ -82,7 +84,7 @@ def load_repo_rules(
             base_sha,
             len(rejected),
         )
-        return RepoRules(status=RulesStatus.EMPTY, rejected=rejected, fetched_at=fetched_at)
+        return RepoRules(status=RulesStatus.EMPTY, rejected=rejected, fetched_at=fetched_at, text_digest=digest)
     if rejected:
         logger.info(
             "правила %s@%s: отклонено %d из %d",
@@ -92,7 +94,7 @@ def load_repo_rules(
             len(rules) + len(rejected),
         )
     return RepoRules(
-        status=RulesStatus.LOADED, rules=rules, rejected=rejected, fetched_at=fetched_at
+        status=RulesStatus.LOADED, rules=rules, rejected=rejected, fetched_at=fetched_at, text_digest=digest
     )
 
 

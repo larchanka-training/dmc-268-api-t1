@@ -20,9 +20,10 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from uuid import UUID
 
-from app.application.context_assembly import ContextLimits
+from app.application.context_assembly import SCHEMA, AssembledContext, ContextLimits
 from app.application.llm_review import LlmLimits, request_review, request_verification
 from app.application.merge_gate_publish import (
     SETTLE_ATTEMPTS,
@@ -40,13 +41,15 @@ from app.application.ports.run_outcome import (
 from app.application.ports.stage_tracer import NO_STAGE_TRACING, StageTracer
 from app.application.ports.unit_of_work import RunStateConflict
 from app.application.ports.vcs_gateway import VcsGateway
-from app.application.publish_review import publish_review
+from app.application.publish_review import publish_review, refresh_threads
+from app.application.review_journal import RunJournal, complete_run
 from app.application.review_run_steps import (
     StepRecorder,
     called_model,
     close_abandoned_steps,
 )
 from app.application.use_cases.build_review_context import (
+    JournalSource,
     build_review_context,
     fetch_review_diff,
 )
@@ -54,6 +57,7 @@ from app.domain.billing import covers, estimate_run_cost
 from app.domain.entities import (
     ContextPayload,
     Finding,
+    ReviewedHunk,
     ReviewJob,
     ReviewRun,
     ReviewRunStep,
@@ -64,12 +68,14 @@ from app.domain.enums import (
     CoverageReason,
     ReviewRunStage,
     ReviewRunStatus,
+    TriggerSource,
     VerificationOutcome,
 )
 from app.domain.lifecycle import advance
 from app.domain.llm_errors import LlmError, LlmOutputError
 from app.domain.llm_usage import NO_USAGE, LlmUsage
 from app.domain.prompt import PromptTexts, build_review_prompt, prompt_tokens
+from app.domain.review_scope import config_digest, journal_changes
 from app.domain.run_steps import error_code
 from app.domain.vcs_errors import VcsError, VcsTransientError
 from app.domain.verification import apply_verdicts, screen_findings
@@ -355,6 +361,45 @@ def _settle_own_head(
         logger.warning("%s на %s не выставлен", failure, job.head_sha, exc_info=True)
 
 
+def _journal_entries(uow: UnitOfWork, merge_request_id: UUID, config: str) -> list[ReviewedHunk]:
+    """Записи журнала своей короткой транзакцией: дальше прогон ходит в GitHub и модель."""
+    with uow:
+        return uow.reviewed_hunks.list_for_config(merge_request_id, config)
+
+
+def _run_journal(
+    assembled: AssembledContext,
+    run: ReviewRun,
+    *,
+    findings: Sequence[Finding] = (),
+    suppressed_finding_ids: frozenset[UUID] = frozenset(),
+    rejected_paths: frozenset[str] = frozenset(),
+    now: datetime,
+    new_id: Callable[[], UUID],
+) -> RunJournal | None:
+    """Журнал прогона по его итогам; без инкрементального ревью журнала нет."""
+    if assembled.scope is None:
+        return None
+    return RunJournal(
+        scope=assembled.scope,
+        config_digest=assembled.config_digest,
+        changes=partial(
+            journal_changes,
+            shown=assembled.hunks,
+            findings=findings,
+            suppressed_finding_ids=suppressed_finding_ids,
+            rejected_paths=rejected_paths,
+            rules_unavailable=assembled.rules_unavailable,
+            rules_budget_paths=assembled.rules_budget_paths,
+            merge_request_id=run.merge_request_id,
+            config_digest=assembled.config_digest,
+            review_run_id=run.id,
+            now=now,
+            new_id=new_id,
+        ),
+    )
+
+
 def reserve_or_refuse(
     uow: UnitOfWork,
     run: ReviewRun,
@@ -417,6 +462,7 @@ def run_review(
     run_outcome: RunOutcomeRecorder = NO_RUN_OUTCOME,
     billing_enabled: bool = False,
     incremental_review_enabled: bool = False,
+    model_chain: Sequence[str] = (),
     paused_for: Callable[[], float | None] = lambda: None,
 ) -> None:
     """Довести прогон до терминального состояния.
@@ -441,7 +487,10 @@ def run_review(
     `ReviewNotStarted`: воркер вернёт сообщение в очередь на повтор (#157).
     `incremental_review_enabled` — `INCREMENTAL_REVIEW_ENABLED`: при взятии задачи и перед
     `publishing` head прогона сверяется со свежим head PR, вытесненный прогон переходит в
-    `cancelled` (`_superseding_head`). Ручные прогоны сверяются так же.
+    `cancelled` (`_superseding_head`). Ручные прогоны сверяются так же. Модели уходят только
+    hunk'и, не покрытые журналом проверенных, и прогон `completed` пополняет журнал
+    (`complete_run`); с пустой областью он завершается без модели и без ревью. Ручной прогон
+    идёт мимо журнала. `model_chain` — настроенная цепочка моделей для дайджеста конфигурации.
 
     `paused_for` — сколько ещё ждать провайдеров на паузе breaker'а (`deferral`);
     не `None` — прогон не захватывается, а откладывается `ReviewDeferred` (#294).
@@ -510,6 +559,16 @@ def run_review(
         diff = fetch_review_diff(job, vcs_gateway, max_bytes=context_limits.diff_max_bytes)
         steps.finish()
 
+        journal_source = None
+        if incremental_review_enabled:
+            journal_source = JournalSource(
+                config_digest=lambda rules_digest: config_digest(
+                    prompts=prompt_texts, rules_digest=rules_digest, schema_version=SCHEMA, models=model_chain
+                ),
+                entries=partial(_journal_entries, uow, run.merge_request_id),
+                manual=run.trigger is TriggerSource.MANUAL,
+            )
+
         steps.start(ReviewRunStage.BUILDING_CONTEXT)
         assembled = build_review_context(
             job,
@@ -521,11 +580,31 @@ def run_review(
             review_run_id=run.id,
             now=now(),
             new_id=new_id,
+            journal=journal_source,
         )
         context = assembled.payload
         with uow:
             uow.context_payloads.add(context)
             uow.commit()
+        # Решает область, а не то, что вошло в пакет. Ни модели, ни резерва: прогон бесплатный.
+        if assembled.scope is not None and not assembled.scope.hunks:
+            # Вытесненный прогон не трогает ни журнал, ни gate. Набор - как при взятии задачи: модель
+            # не вызывалась, и после force-push отставшее чтение отменило бы прогон живого head.
+            if _superseding_head(job, run, vcs_gateway, _SUPERSEDED_AT_CLAIM):
+                _transition(uow, run, ReviewRunStatus.CANCELLED, now())
+                _discard_cancelled(uow, run.id, steps, meter.total, last_status=run.status, now=now)
+                _settle_own_head(uow, vcs_gateway, job, run, failure="check run отменённого прогона")
+                return
+            refresh_threads(job, run, uow=uow, vcs=vcs_gateway, now=now(), new_id=new_id)
+            run = replace(run, tokens_used=0, usage=NO_USAGE, duration_seconds=monotonic() - started_at)
+            moment = now()
+            complete_run(uow, run, moment, _run_journal(assembled, run, now=moment, new_id=new_id))
+            steps.finish()
+            logger.info("непроверенных изменений нет, прогон завершён без модели")
+            run_outcome.run_finished(ReviewRunStatus.COMPLETED.value)
+            close_abandoned_steps(uow, run.id, now=moment, known=steps.unwritten)
+            _settle_own_head(uow, vcs_gateway, job, run, failure="check run прогона без ревью")
+            return
         # Проверка баланса - в шаге сборки контекста: её запись прогона, как любая, внутри шага.
         if billing_enabled:
             run = reserve_or_refuse(
@@ -642,7 +721,7 @@ def run_review(
             uow.commit()
 
         run = _transition(uow, run, ReviewRunStatus.PUBLISHING, now())
-        publish_review(
+        suppressed = publish_review(
             job,
             run,
             result,
@@ -651,12 +730,31 @@ def run_review(
             vcs=vcs_gateway,
             now=now(),
             new_id=new_id,
+            incremental_review_enabled=incremental_review_enabled,
         )
-        steps.finish()
+        # С журналом шаг открыт до его записи: её сбой падает в `publishing`, а не оставляет
+        # прогон `failed` при одних `completed`-шагах.
+        if assembled.scope is None:
+            steps.finish()
 
         run = replace(run, duration_seconds=monotonic() - started_at)
         moment = now()
-        _transition(uow, run, ReviewRunStatus.COMPLETED, moment)
+        complete_run(
+            uow,
+            run,
+            moment,
+            _run_journal(
+                assembled,
+                run,
+                findings=verification.findings,
+                suppressed_finding_ids=suppressed,
+                rejected_paths=screening.rejected_paths,
+                now=moment,
+                new_id=new_id,
+            ),
+        )
+        if assembled.scope is not None:
+            steps.finish()
         run_outcome.run_finished(ReviewRunStatus.COMPLETED.value)
         # Шаг, чей исход не записался, иначе остался бы `running` у завершённого прогона.
         close_abandoned_steps(uow, run.id, now=moment, known=steps.unwritten)

@@ -9,19 +9,31 @@ GitHub переносит тред на новую строку (`FakeGitHub.mov
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from app.application.ports.llm_gateway import LlmRequest, LlmResponse
-from app.domain.enums import ReviewRunStatus
+from app.domain.entities import ReviewJob
+from app.domain.enums import ReviewRunStatus, TriggerSource
+from app.domain.ids import new_id
+from app.domain.llm_usage import NO_USAGE
+from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.infrastructure.queue.rabbitmq import DLQ_NAME
 
 from ..conftest import requires_broker, requires_db
-from ..fakes.github_api import PullRequest
+from ..fakes.github_api import (
+    INSTALLATION_ID,
+    REPO_FULL_NAME,
+    REPO_PROVIDER_ID,
+    PullRequest,
+)
 from ..fakes.llm_gateway import (
+    Scripted,
     ScriptedLlmGateway,
     finding_json,
     review_response,
@@ -259,3 +271,103 @@ def test_a_rollback_read_with_a_lag_does_not_leave_the_check_in_progress(stack: 
     last = stack.github.check_runs[-1]
     assert (last.head_sha, last.status, last.conclusion) == (head_a, "completed", "failure")
     assert stack.queue_depth(DLQ_NAME) == 0
+
+
+# --- только непроверенные hunk'и (change `incremental-review`) -----------------
+
+OTHER = "app/refunds.py"
+REFUND = "def refund(amount):\n    return amount\n"
+
+
+def _incremental(stack: Stack) -> None:
+    stack.settings = stack.settings.model_copy(update={"incremental_review_enabled": True})
+
+
+def _push_files(stack: Stack, head_sha: str, files: dict[str, str]) -> PullRequest:
+    return stack.github.open_pull(PR, base_sha=BASE, head_sha=head_sha, head_files=files)
+
+
+def _run_once(stack: Stack, pull: PullRequest, action: str, *findings: dict[str, object]) -> tuple[str, ScriptedLlmGateway]:
+    """Доставка и один проход воркера; модель без ответов - значит, звать её не должны."""
+    response = deliver(TestClient(stack.api()), pull, action=action)
+    assert response.status_code == 202, response.text
+    run_id: str = response.json()["id"]
+    script: list[Scripted | LlmResponse[Any] | Exception] = [review_response(*findings)]
+    if findings:
+        script.append(verification_response(*((f"F{i}", "keep") for i in range(1, len(findings) + 1))))
+    llm = ScriptedLlmGateway(script)
+    stack.work(llm, 1)
+    assert stack.run(run_id).status is ReviewRunStatus.COMPLETED
+    assert stack.queue_depth(DLQ_NAME) == 0
+    return run_id, llm
+
+
+def _shown_paths(stack: Stack, run_id: str) -> list[str]:
+    return [item["path"] for item in stack.context_body(run_id)["diff"]]
+
+
+def test_a_push_of_a_lock_file_only_skips_the_model_and_keeps_the_gate(stack: Stack) -> None:
+    _incremental(stack)
+    _run_once(stack, _push_files(stack, "e1" * 20, {PATH: V1}), "opened", _old(3))
+    # Находка держит hunk на перепроверке, пока модель не пройдёт его без неё.
+    _run_once(stack, _push_files(stack, "e2" * 20, {PATH: V1}), "synchronize")
+
+    pull = _push_files(stack, "e3" * 20, {PATH: V1, "uv.lock": "version = 1\n"})
+    run_id, llm = _run_once(stack, pull, "synchronize")
+
+    assert llm.requests == []
+    assert stack.run(run_id).tokens_used == 0
+    assert len(stack.github.reviews_of(PR)) == 2
+    last = stack.github.check_runs[-1]
+    assert (last.head_sha, last.conclusion) == ("e3" * 20, "failure")
+
+
+def test_a_push_changing_one_file_sends_the_model_only_that_file(stack: Stack) -> None:
+    _incremental(stack)
+    _run_once(stack, _push_files(stack, "e1" * 20, {PATH: V1, OTHER: REFUND}), "opened")
+
+    pull = _push_files(stack, "e2" * 20, {PATH: V1, OTHER: REFUND + "\nLIMIT = 10\n"})
+    run_id, _ = _run_once(stack, pull, "synchronize")
+
+    assert _shown_paths(stack, run_id) == [OTHER]
+
+
+def test_a_reverted_file_is_reviewed_again_when_it_comes_back(stack: Stack) -> None:
+    _incremental(stack)
+    _run_once(stack, _push_files(stack, "e1" * 20, {PATH: V1, OTHER: REFUND}), "opened")
+    _, llm = _run_once(stack, _push_files(stack, "e2" * 20, {PATH: V1}), "synchronize")
+    assert llm.requests == []
+
+    run_id, _ = _run_once(stack, _push_files(stack, "e3" * 20, {PATH: V1, OTHER: REFUND}), "synchronize")
+
+    assert _shown_paths(stack, run_id) == [OTHER]
+
+
+def test_a_manual_run_on_a_covered_head_reviews_the_whole_diff(stack: Stack) -> None:
+    _incremental(stack)
+    head = "e1" * 20
+    first_run, _ = _run_once(stack, _push_files(stack, head, {PATH: V1, OTHER: REFUND}), "opened")
+    first = stack.run(first_run)
+    now = datetime.now(UTC)
+    manual = replace(
+        first, id=new_id(), trigger=TriggerSource.MANUAL, status=ReviewRunStatus.QUEUED,
+        created_at=now, updated_at=now, last_progress_at=now,
+    )
+    manual = replace(manual, model=None, tokens_used=None, usage=NO_USAGE, duration_seconds=None)
+    with SqlAlchemyUnitOfWork(stack.engine) as work:
+        work.review_runs.add(manual)
+        work.commit()
+    assert first.base_sha is not None
+    stack.container().job_queue().enqueue(
+        ReviewJob(
+            id=new_id(), review_run_id=manual.id, event_type="pull_request", action="opened",
+            installation_id=INSTALLATION_ID, repository_provider_id=REPO_PROVIDER_ID,
+            repository_full_name=REPO_FULL_NAME, pull_request_number=PR, head_sha=head, base_sha=first.base_sha,
+        )
+    )
+    llm = ScriptedLlmGateway([review_response()])
+
+    stack.work(llm, 1)
+
+    assert stack.run(manual.id).status is ReviewRunStatus.COMPLETED
+    assert sorted(_shown_paths(stack, str(manual.id))) == [PATH, OTHER]

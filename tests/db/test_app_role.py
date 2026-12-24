@@ -24,7 +24,14 @@ from sqlalchemy.exc import ProgrammingError
 
 from alembic import command
 from app.application.review_pipeline import reserve_or_refuse
-from app.domain.entities import BalanceCredit, MergeRequest, Repository, ReviewRun, User
+from app.domain.entities import (
+    BalanceCredit,
+    MergeRequest,
+    Repository,
+    ReviewedHunk,
+    ReviewRun,
+    User,
+)
 from app.domain.enums import MergeRequestState, Provider, ReviewRunStatus, TriggerSource
 from app.domain.ids import new_id
 from app.infrastructure.db.run_changes import PostgresRunChanges, listen_conninfo
@@ -192,6 +199,21 @@ def test_a_table_of_a_later_revision_is_open_to_the_role(migrated, app_engine) -
     finally:
         with migrated.begin() as conn:
             conn.execute(text("DROP TABLE app_role_later"))
+
+
+def test_the_role_reads_and_writes_the_review_journal(app_engine) -> None:
+    _, run = _seed(app_engine)
+    entry = ReviewedHunk(
+        id=new_id(), merge_request_id=run.merge_request_id, path="a.py", hunk_digest="h", config_digest="c",
+        review_run_id=run.id, recheck_reason=None, positions=(0,), created_at=NOW, updated_at=NOW,
+    )
+    with SqlAlchemyUnitOfWork(app_engine) as work:
+        work.reviewed_hunks.upsert_many([entry])
+        work.reviewed_hunks.upsert_many([entry])
+        assert work.reviewed_hunks.list_for_config(run.merge_request_id, "c") != []
+        work.reviewed_hunks.delete_files(run.merge_request_id, "c", ["a.py"])
+        work.reviewed_hunks.delete_other_files(run.merge_request_id, [])
+        work.commit()
 
 
 def _role_exists(engine: Engine) -> bool:

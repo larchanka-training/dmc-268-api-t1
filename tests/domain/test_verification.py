@@ -310,3 +310,16 @@ def test_other_findings_are_dropped_as_usual(
     assert applied.kept == ()
     assert applied.dropped == ((finding, "нет в коде"),)
     assert applied.overruled == ()
+
+
+def test_paths_of_rejected_candidates_are_the_paths_of_the_diff() -> None:
+    """Путь, каким его видела модель, сводится к пути диффа; чужой файл и дубли не считаются."""
+    screening = _screen(
+        _candidate(99),
+        _candidate(99, path=MARKED_AS_SHOWN),
+        _candidate(3, path="other.py"),
+    )
+    duplicated = _screen(_candidate(3, path="alembic/env.py"), _candidate(3, path="alembic/env.py"))
+
+    assert screening.rejected_paths == {"app/core.py", MARKED}
+    assert (duplicated.rejected, duplicated.rejected_paths) == (1, frozenset())

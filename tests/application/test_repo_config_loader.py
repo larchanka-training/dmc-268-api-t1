@@ -196,3 +196,22 @@ def test_fetched_at_survives_cache_for_every_cached_status() -> None:
     second = _load(vcs, cache, now=LATER)
     assert first == second
     assert second.fetched_at == NOW
+
+
+def test_digest_follows_the_text_of_the_rules_cached_or_fresh() -> None:
+    cache = FakeCache()
+    fresh = _load(FakeVcs(files={(PATH, BASE): RULES_MD}), cache)
+    cached = _load(FakeVcs(), cache)
+    other = _load(FakeVcs(files={(PATH, BASE): RULES_MD + "\n"}), FakeCache())
+    empty = _load(FakeVcs(files={(PATH, BASE): "проза"}), FakeCache())
+
+    assert fresh.digest == cached.digest
+    assert len({fresh.digest, other.digest, empty.digest}) == 3
+
+
+def test_every_status_without_text_has_its_own_digest() -> None:
+    statuses = [RulesStatus.ABSENT, RulesStatus.TOO_LARGE, RulesStatus.UNAVAILABLE]
+
+    digests = {RepoRules(status=status).digest for status in statuses}
+
+    assert len(digests) == 3

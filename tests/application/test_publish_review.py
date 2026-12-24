@@ -406,6 +406,45 @@ def _publish(uow: FakeUnitOfWork, vcs: RecordingVcsGateway) -> None:
     )
 
 
+def test_without_the_flag_publishing_does_not_read_the_repository(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Репозиторий нужен только порогу открытых тредов: без флага запросы к базе - как прежде."""
+    uow, vcs = FakeUnitOfWork(), RecordingVcsGateway()
+    _seed_prior_thread(uow, severity=FindingSeverity.CRITICAL)
+    read = uow.repositories.get
+    before_review: list[UUID] = []
+
+    def spy(repository_id: UUID) -> Repository | None:
+        if not vcs.publications:
+            before_review.append(repository_id)
+        return read(repository_id)
+
+    monkeypatch.setattr(uow.repositories, "get", spy)
+
+    _publish(uow, vcs)
+
+    assert before_review == []
+
+
+@pytest.mark.parametrize(
+    ("enabled", "severity", "named"),
+    [(True, FindingSeverity.CRITICAL, True), (False, FindingSeverity.CRITICAL, False), (True, FindingSeverity.HIGH, False)],
+)
+def test_the_open_threads_line_needs_the_flag_and_a_blocking_thread(
+    enabled: bool, severity: FindingSeverity, named: bool
+) -> None:
+    """Порог репозитория - `critical`: тред `high` мердж не блокирует."""
+    uow, vcs = FakeUnitOfWork(), RecordingVcsGateway()
+    _seed_prior_thread(uow, severity=severity)
+
+    publish_review(
+        JOB, _publishing_run(uow), LlmReviewResult(model="m", findings=()), coverage=NO_COVERAGE,
+        uow=uow, vcs=vcs, now=NOW, new_id=_ids(), incremental_review_enabled=enabled,
+    )
+
+    ((body, _),) = vcs.publications
+    assert ("**Открытые замечания:**" in body) is named
+
+
 def _inline_drafts(vcs: RecordingVcsGateway) -> tuple[InlineCommentDraft, ...]:
     ((_, drafts),) = vcs.publications
     return drafts

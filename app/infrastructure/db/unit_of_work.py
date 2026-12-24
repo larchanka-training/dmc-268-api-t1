@@ -16,6 +16,7 @@ from app.application.ports.repositories import (
     ProviderTokenRepo,
     PublishedCommentRepo,
     RepositoryRepo,
+    ReviewedHunkRepo,
     ReviewRunRepo,
     ReviewRunStepRepo,
     SessionRepo,
@@ -31,6 +32,7 @@ from app.infrastructure.db.repositories import (
     SqlAlchemyProviderTokenRepo,
     SqlAlchemyPublishedCommentRepo,
     SqlAlchemyRepositoryRepo,
+    SqlAlchemyReviewedHunkRepo,
     SqlAlchemyReviewRunRepo,
     SqlAlchemyReviewRunStepRepo,
     SqlAlchemySessionRepo,
@@ -75,6 +77,7 @@ class SqlAlchemyUnitOfWork:
         self.review_run_steps: ReviewRunStepRepo = SqlAlchemyReviewRunStepRepo(session)
         self.context_payloads: ContextPayloadRepo = SqlAlchemyContextPayloadRepo(session)
         self.findings: FindingRepo = SqlAlchemyFindingRepo(session)
+        self.reviewed_hunks: ReviewedHunkRepo = SqlAlchemyReviewedHunkRepo(session)
         self.published_comments: PublishedCommentRepo = SqlAlchemyPublishedCommentRepo(
             session
         )

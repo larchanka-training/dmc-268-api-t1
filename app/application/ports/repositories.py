@@ -6,7 +6,7 @@
 SQLAlchemy.
 """
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Protocol
@@ -24,6 +24,7 @@ from app.domain.entities import (
     PublishedComment,
     Repository,
     RepositorySettings,
+    ReviewedHunk,
     ReviewRun,
     ReviewRunListEntry,
     ReviewRunStep,
@@ -92,6 +93,11 @@ class RepositoryRepo(Protocol):
 
 class MergeRequestRepo(Protocol):
     def get(self, merge_request_id: UUID) -> MergeRequest | None: ...
+
+    def lock(self, merge_request_id: UUID) -> None:
+        """Заблокировать запрос на изменение до конца транзакции: прогоны одного PR пишут
+        журнал по очереди."""
+        ...
 
     def find_by_number(self, repository_id: UUID, number: int) -> MergeRequest | None: ...
 
@@ -216,6 +222,24 @@ class ContextPayloadRepo(Protocol):
 
     def body_expiry_stats_for_run(self, review_run_id: UUID) -> BodyExpiryStats:
         """Число пакетов прогона, число стёртых тел и самое позднее время стирания; тела не читаются."""
+        ...
+
+
+class ReviewedHunkRepo(Protocol):
+    """Журнал проверенных hunk'ов (`incremental-review`). Пишет и удаляет только прогон `completed`."""
+
+    def list_for_config(self, merge_request_id: UUID, config_digest: str) -> list[ReviewedHunk]: ...
+
+    def upsert_many(self, entries: Sequence[ReviewedHunk]) -> None:
+        """Записать; запись с тем же ключом получает позиции, причину и прогон новой. Ключи в списке не повторяются."""
+        ...
+
+    def delete_files(self, merge_request_id: UUID, config_digest: str, paths: Collection[str]) -> None:
+        """Удалить записи файлов при этой конфигурации: у файла исчез проверенный hunk."""
+        ...
+
+    def delete_other_files(self, merge_request_id: UUID, keep_paths: Collection[str]) -> None:
+        """Удалить при любой конфигурации записи файлов не из `keep_paths`: в PR diff их нет."""
         ...
 
 

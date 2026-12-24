@@ -25,6 +25,7 @@ from app.domain.enums import (
     MergeRequestState,
     PromptRole,
     Provider,
+    RecheckReason,
     ReviewRunStage,
     ReviewRunStatus,
     ReviewRunStepStatus,
@@ -358,6 +359,29 @@ class BotThread:
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewedHunk:
+    """Запись журнала проверенных hunk'ов запроса на изменение (`incremental-review`).
+
+    Ключ в пределах запроса на изменение — путь, дайджест hunk'а и дайджест конфигурации.
+    `recheck_reason` пусто — hunk покрыт и модели повторно не уходит.
+    `positions` — номера всех вхождений дайджеста среди hunk'ов файла в PR diff последнего
+    прогона `completed`, с нуля: по ним видно, что проверенное убрали или переставили.
+    Повторяющийся в файле дайджест запись не покрывает.
+    """
+
+    id: UUID
+    merge_request_id: UUID
+    path: str
+    hunk_digest: str
+    config_digest: str
+    review_run_id: UUID
+    recheck_reason: RecheckReason | None
+    positions: tuple[int, ...]
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class ReviewJob:
     """Сообщение очереди, которое просит проверить один коммит.
 
@@ -511,6 +535,14 @@ class RepoRules:
     rules: tuple[RepoRule, ...] = ()
     rejected: tuple[RejectedRule, ...] = ()
     fetched_at: datetime | None = None
+    # SHA-256 текста файла; пусто, когда текста нет.
+    text_digest: str = field(default="", compare=False)
+
+    @property
+    def digest(self) -> str:
+        """Дайджест правил для дайджеста конфигурации ревью (`incremental-review`): по тексту,
+        а без него - свой у каждого статуса."""
+        return self.text_digest or f"status:{self.status.value}"
 
 
 @dataclass(frozen=True, slots=True)

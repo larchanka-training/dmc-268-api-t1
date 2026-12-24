@@ -75,6 +75,7 @@ from app.worker.factory import (
     context_limits,
     llm_limits,
     load_checked_prompt_texts,
+    model_chain,
 )
 
 from ..fakes.github_api import (
@@ -209,6 +210,7 @@ class Stack:
             load_checked_prompt_texts(self.settings, DEFAULT_PROMPTS_DIR),
             paused_for=paused_for,
             incremental_review_enabled=self.settings.incremental_review_enabled,
+            model_chain=model_chain(self.settings),
         )
         sweep = None if stale_limit is None else build_maintenance(
             container.unit_of_work,

@@ -274,3 +274,16 @@ REVIEWED_STATUSES: frozenset[ReviewRunStatus] = TERMINAL_STATUSES - {ReviewRunSt
 RETRYABLE_STATUSES: frozenset[ReviewRunStatus] = frozenset(
     {ReviewRunStatus.FAILED, ReviewRunStatus.CANCELLED}
 )
+
+
+class RecheckReason(StrEnum):
+    """Почему запись журнала hunk не покрывает: модель получит его снова (`incremental-review`, D5).
+
+    Порядок членов — приоритет при нескольких причинах: причины, не освобождающие от неполного
+    покрытия, важнее освобождающих.
+    """
+
+    RULES_UNAVAILABLE = "rules_unavailable"
+    RULES_BUDGET = "rules_budget"
+    FINDING = "finding"
+    REJECTED = "rejected"

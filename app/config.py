@@ -346,7 +346,7 @@ class Settings(BaseSettings):
     # change: откат на стенде - выключить флаг.
     incremental_review_enabled: bool = Field(
         default=False,
-        description="Вытеснять прогоны прежних head новым push и не принимать устаревшие доставки",
+        description="Ревьюить только непроверенные hunk'и, вытеснять прогоны прежних head и не принимать устаревшие доставки",
     )
 
     # Повтор упавших доставок вебхука (#149): GitHub сам их не повторяет. Без

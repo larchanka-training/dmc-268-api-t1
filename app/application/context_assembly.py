@@ -56,14 +56,16 @@ from app.domain.entities import (
     ReviewJob,
     ShownRule,
 )
-from app.domain.enums import Language
+from app.domain.enums import Language, RulesStatus
 from app.domain.hunk_context import (
     SURROUNDING_LINES,
     WHOLE_FILE_MAX_BYTES,
     expand_hunks,
+    mask_unchanged,
 )
 from app.domain.repo_rules import RULES_PATH, applicable_rules
 from app.domain.review_coverage import ReviewCoverage, review_coverage
+from app.domain.review_scope import Scope, split_segments
 from app.domain.secret_redaction import may_hold_secrets, redact_secrets
 from app.domain.untrusted import fence, sanitize
 
@@ -135,6 +137,13 @@ class AssembledContext:
     coverage: ReviewCoverage
     # Правила, вошедшие в пакет, - по тому же принципу для ссылки на правило.
     rules: tuple[ShownRule, ...] = ()
+    # Файлы, чьё применимое правило не вошло в долю правил, и непрочитанные правила -
+    # причины перепроверки для журнала (`incremental-review`).
+    rules_budget_paths: frozenset[str] = frozenset()
+    rules_unavailable: bool = False
+    # Область инкрементального прогона и дайджест конфигурации; без флага области нет.
+    scope: Scope | None = None
+    config_digest: str = ""
 
 
 def assemble_context(
@@ -150,7 +159,10 @@ def assemble_context(
     review_run_id: UUID,
     now: datetime,
     new_id: Callable[[], UUID],
+    scope: Scope | None = None,
 ) -> AssembledContext:
+    """`scope` - область инкрементального прогона: модели уходят только её hunk'и (у нового
+    файла - сегменты), а окна и файл целиком - только файлам, чьи hunk'и в области все."""
     reviewable = filter_diff_files(files, max_file_bytes=limits.diff_file_max_bytes)
     reviewable_paths = {f.file_path for f in reviewable}
     omitted: list[dict[str, Any]] = [
@@ -209,23 +221,37 @@ def assemble_context(
         for path in (f.file_path, f.old_path)
         if path is not None
     }
-    candidate_paths = tuple(dict.fromkeys(h.file_path for f in reviewable for h in f.hunks))
+    # Список, а не словарь по пути: при смене типа файл <-> симлинк git пишет один путь двумя секциями.
+    to_show: list[tuple[ParsedFile, Sequence[Hunk]]] = [(f, f.hunks) for f in reviewable]
+    # Файлы, часть hunk'ов которых проверена раньше: окно показало бы их изменения как
+    # неизменённый код под чужим заголовком.
+    partly_covered: set[str] = set()
+    if scope is not None:
+        in_scope = set(scope.hunks)
+        to_show = [
+            (f, tuple(hunk for hunk in split_segments(f).hunks if hunk in in_scope)) for f in reviewable
+        ]
+        partly_covered = {h.file_path for h in scope.covered}
+    candidate_paths = tuple(dict.fromkeys(h.file_path for _, hunks in to_show for h in hunks))
     wanted = sum(Budget.cost(item) for item, _ in _rule_items(rules, candidate_paths, safe_paths))
     rules_share = budget.split(min(limits.rules_max_tokens * BYTES_PER_TOKEN, wanted))
 
     shown: list[Hunk] = []
     # Элементы `diff` по файлам: второй проход заменяет их у файла целиком.
     diff_items: dict[str, list[dict[str, Any]]] = {}
-    for parsed in reviewable:
+    for parsed, hunks in to_show:
         safe_path = safe_paths[parsed.file_path]
-        for hunk in parsed.hunks:
+        for hunk in hunks:
+            # С областью любой hunk может уйти без вида (покрытый сосед, бюджет), а рядом - AST того же
+            # файла: маску вида неизменённые строки получают сразу.
+            text = mask_unchanged(hunk.text) if scope is not None else hunk.text
             # Обезвреживание текст не укорачивает, а символ стоит в пакете не меньше байта:
             # ханк длиннее остатка не поместится. Отбрасываем его до `sanitize`, которая
             # раздувает управляющие символы в 8 раз и выводила воркер за память (#328).
-            if len(hunk.text) > budget.remaining:
+            if len(text) > budget.remaining:
                 omitted.append(_hunk_omission(safe_path, hunk))
                 continue
-            item = _diff_item(parsed, hunk.text, safe_paths)
+            item = _diff_item(parsed, text, safe_paths)
             if budget.take(item):
                 diff_items.setdefault(parsed.file_path, []).append(item)
                 shown.append(hunk)
@@ -234,6 +260,7 @@ def assemble_context(
     file_paths = tuple(dict.fromkeys(h.file_path for h in shown))
 
     shown_rules: list[ShownRule] = []
+    rules_budget_paths: set[str] = set()
     for item, rule in _rule_items(rules, file_paths, safe_paths):
         section = "items" if rule is not None else "rejected"
         if rules_share.take(item):
@@ -242,6 +269,8 @@ def assemble_context(
                 shown_rules.append(rule)
         elif section == "items":
             omitted.append(_omission(RULES_PATH, "rule", "budget", name=item["name"]))
+            if rule is not None:
+                rules_budget_paths.update(rule.files)
         else:
             omitted.append(_omission(RULES_PATH, "rejected_rule", "budget"))
     budget.merge(rules_share)
@@ -252,37 +281,40 @@ def assemble_context(
     # Второй проход - только файлы, у которых вошли все hunk'и: окну без изменения не место.
     # Файлы с секретами по имени не расширяются: `redact_secrets` ловит не всякий секрет.
     complete = [
-        (parsed, source)
-        for parsed in reviewable
+        (parsed, hunks, source)
+        for parsed, hunks in to_show
         if (source := sources.get(parsed.file_path)) is not None
-        and parsed.hunks
+        and hunks
+        and parsed.file_path not in partly_covered
         and not may_hold_secrets(parsed.file_path)
-        and len(shown_by_file.get(parsed.file_path, ())) == len(parsed.hunks)
+        and len(shown_by_file.get(parsed.file_path, ())) == len(hunks)
     ]
     whole: set[str] = set()
-    for parsed, source in complete:
+    for parsed, hunks, source in complete:
         if len(source.encode("utf-8")) <= WHOLE_FILE_MAX_BYTES:
-            views = expand_hunks(parsed.hunks, source, source.count("\n") + 1)
+            views = expand_hunks(hunks, source, source.count("\n") + 1)
             # Виды, равные исходным, - файл уже целиком в hunk'ах (новый файл): тоже `whole_file`.
             if _expand(budget, diff_items, parsed, views, safe_paths):
                 whole.add(parsed.file_path)
     # Файл целиком виден модели весь: AST для него не нужен.
     ast_files = [a for a in asts if a.path in shown_by_file and a.path not in whole]
+    # AST - тоже неизменённые строки файла.
+    mask = redact_secrets if scope is not None else str
     for file_ast in ast_files:
         scopes = select_scopes(file_ast.outline, touched_lines(shown_by_file[file_ast.path]))
         if scopes:
-            _take_ast(budget, body, omitted, file_ast, "scopes", _render_scopes(scopes))
+            _take_ast(budget, body, omitted, file_ast, "scopes", mask(_render_scopes(scopes)))
     for file_ast in ast_files:
         if file_ast.outline.imports:
-            _take_ast(budget, body, omitted, file_ast, "imports", "\n".join(file_ast.outline.imports))
+            _take_ast(budget, body, omitted, file_ast, "imports", mask("\n".join(file_ast.outline.imports)))
 
     surrounding = False
-    for parsed, source in complete:
+    for parsed, hunks, source in complete:
         if parsed.file_path in whole:
             continue
-        views = expand_hunks(parsed.hunks, source, SURROUNDING_LINES)
+        views = expand_hunks(hunks, source, SURROUNDING_LINES)
         # Окно, равное исходным hunk'ам, ничего не добавило: уровень `surrounding` не ставится.
-        if views != tuple(h.text for h in parsed.hunks) and _expand(budget, diff_items, parsed, views, safe_paths):
+        if views != tuple(h.text for h in hunks) and _expand(budget, diff_items, parsed, views, safe_paths):
             surrounding = True
     body["diff"] = [item for items in diff_items.values() for item in items]
 
@@ -314,7 +346,10 @@ def assemble_context(
         ),
         hunks=tuple(shown),
         rules=tuple(shown_rules),
-        coverage=review_coverage(files, shown, max_file_bytes=limits.diff_file_max_bytes),
+        coverage=review_coverage(files, shown, max_file_bytes=limits.diff_file_max_bytes, scope=scope),
+        rules_budget_paths=frozenset(rules_budget_paths),
+        rules_unavailable=rules.status is RulesStatus.UNAVAILABLE,
+        scope=scope,
     )
 
 
