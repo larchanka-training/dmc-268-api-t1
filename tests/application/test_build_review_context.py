@@ -18,6 +18,7 @@ from app.domain.diff_parser import parse_diff
 from app.domain.entities import Definition, FileOutline, Hunk, ReviewedHunk, ReviewJob
 from app.domain.enums import DefinitionKind, Language, RecheckReason
 from app.domain.review_scope import hunk_digest
+from app.domain.secret_redaction import REDACTED
 from app.domain.vcs_errors import DiffTooLargeError, VcsError
 
 from ..fakes.context import FakeCache, FakeExtractor
@@ -453,3 +454,58 @@ def test_a_journaled_section_of_a_type_change_stays_apart_from_the_new_one(diff:
 
     assert result.hunks == (second,)
     assert (result.coverage.previously, result.coverage.reviewed) == (("conf.py",), ("conf.py",))
+
+
+_GHP = "ghp_" + "a" * 36
+
+
+def test_a_partly_covered_file_hides_secrets_of_unchanged_lines() -> None:
+    """Файл без окна, а маска та же: и строка файла после второго `@@` - неизменённый код."""
+    diff = (
+        "diff --git a/app/a.py b/app/a.py\n--- a/app/a.py\n+++ b/app/a.py\n"
+        "@@ -1,2 +1,3 @@\n x = 1\n+y = 2\n z = 3\n"
+        f"@@ -20,2 +21,3 @@ KEY = '{_GHP}'\n token = '{_GHP}'\n+new = '{_GHP}'\n z = 3\n"
+    )
+    first, second = parse_diff(diff)[0].hunks
+
+    result = _build_scoped(FakeVcs(diff=diff), _Journal(first))
+
+    shown = _shown_text(result)
+    assert shown.count(_GHP) == 1 and f"+new = '{_GHP}'" in shown
+    assert f" token = '{REDACTED}'" in shown and "@@ -20,2 +21,3 @@\n" in shown
+    # Якоря находок и дайджест журнала - по исходному hunk'у.
+    assert result.hunks == (second,)
+
+
+def test_the_budget_counts_the_masked_text_of_a_partly_covered_file() -> None:
+    key = "".join(f" {'A' * 64}\n" for _ in range(40))
+    diff = (
+        "diff --git a/app/a.py b/app/a.py\n--- a/app/a.py\n+++ b/app/a.py\n"
+        "@@ -1,2 +1,3 @@\n x = 1\n+y = 2\n z = 3\n"
+        f"@@ -50,42 +51,43 @@\n -----BEGIN PRIVATE KEY-----\n{key} -----END PRIVATE KEY-----\n+new = 1\n"
+    )
+    first, second = parse_diff(diff)[0].hunks
+    limits = replace(LIMITS, max_tokens=800)
+
+    result = build_review_context(
+        JOB, diff, vcs=FakeVcs(diff=diff), extractor=FakeExtractor(), cache=FakeCache(), limits=limits,
+        review_run_id=JOB.review_run_id, now=NOW, new_id=lambda: UUID(int=9), journal=_Journal(first).source(),
+    )
+
+    assert len(second.text.encode()) > 800 * 3 and result.hunks == (second,)
+
+
+def test_the_rule_share_is_counted_for_the_files_in_scope_only() -> None:
+    """Правило покрытого файла не резервирует бюджет, нужный диффу."""
+    rules = "## Api\n\n- pattern: app/covered.py\n\n" + "".join(f"{n}. {'проверка ' * 20}\n" for n in range(1, 10))
+    big = "diff --git a/app/b.py b/app/b.py\n--- a/app/b.py\n+++ b/app/b.py\n@@ -1 +1,2 @@\n x = 1\n+" + "y" * 1_500 + "\n"
+    diff = _file_diff("app/covered.py") + big
+    covered = parse_diff(diff)[0].hunks[0]
+    vcs = FakeVcs(diff=diff, files={(".review/rules.md", BASE): rules})
+
+    result = build_review_context(
+        JOB, diff, vcs=vcs, extractor=FakeExtractor(), cache=FakeCache(), limits=replace(LIMITS, max_tokens=900),
+        review_run_id=JOB.review_run_id, now=NOW, new_id=lambda: UUID(int=9), journal=_Journal(covered).source(),
+    )
+
+    assert [h.file_path for h in result.hunks] == ["app/b.py"]

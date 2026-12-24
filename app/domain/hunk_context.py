@@ -114,6 +114,13 @@ def _core(hunk: Hunk, body: list[str]) -> _Core:
     )
 
 
+def mask_unchanged(text: str) -> str:
+    """Hunk без окна с той же защитой, что у вида: в контекстных строках секреты - меткой,
+    а строки файла после второго `@@` в заголовке нет (git её обрезает - токен не узнать)."""
+    header, *body = text.split("\n")
+    return "\n".join([header[: header.index("@@", 2) + 2], *_redact_context(body)])
+
+
 def _redact_context(body: list[str]) -> list[str]:
     """Секреты в контекстных строках - блоками подряд идущих строк, чтобы ключ PEM на
     нескольких строках узнавался целиком. `redact_secrets` ставит метку на каждую

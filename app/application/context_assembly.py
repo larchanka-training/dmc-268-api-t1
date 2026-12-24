@@ -61,6 +61,7 @@ from app.domain.hunk_context import (
     SURROUNDING_LINES,
     WHOLE_FILE_MAX_BYTES,
     expand_hunks,
+    mask_unchanged,
 )
 from app.domain.repo_rules import RULES_PATH, applicable_rules
 from app.domain.review_coverage import ReviewCoverage, review_coverage
@@ -241,13 +242,15 @@ def assemble_context(
     for parsed, hunks in to_show:
         safe_path = safe_paths[parsed.file_path]
         for hunk in hunks:
+            # Частично покрытый файл не расширяется, и маску вида его hunk получает здесь.
+            text = mask_unchanged(hunk.text) if parsed.file_path in partly_covered else hunk.text
             # Обезвреживание текст не укорачивает, а символ стоит в пакете не меньше байта:
             # ханк длиннее остатка не поместится. Отбрасываем его до `sanitize`, которая
             # раздувает управляющие символы в 8 раз и выводила воркер за память (#328).
-            if len(hunk.text) > budget.remaining:
+            if len(text) > budget.remaining:
                 omitted.append(_hunk_omission(safe_path, hunk))
                 continue
-            item = _diff_item(parsed, hunk.text, safe_paths)
+            item = _diff_item(parsed, text, safe_paths)
             if budget.take(item):
                 diff_items.setdefault(parsed.file_path, []).append(item)
                 shown.append(hunk)
