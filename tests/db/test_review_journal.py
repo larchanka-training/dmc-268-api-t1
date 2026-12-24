@@ -20,6 +20,7 @@ from app.application.context_assembly import ContextLimits
 from app.application.llm_review import LlmLimits
 from app.application.merge_gate_publish import build_merge_gate_check
 from app.application.ports.llm_gateway import LlmRequest, LlmResponse
+from app.application import review_pipeline
 from app.application.ports.unit_of_work import UnitOfWork
 from app.application.ports.vcs_review import (
     PullRequestReviewPublication,
@@ -33,6 +34,7 @@ from app.domain.entities import (
     ReviewedHunk,
     ReviewJob,
     ReviewRun,
+    ReviewRunStep,
 )
 from app.domain.enums import (
     CommitComparison,
@@ -42,6 +44,7 @@ from app.domain.enums import (
     RecheckReason,
     ReviewRunStage,
     ReviewRunStatus,
+    ReviewRunStepStatus,
     TriggerSource,
 )
 from app.domain.ids import new_id
@@ -62,6 +65,7 @@ from ..fakes.llm_gateway import (
     review_response,
     verification_response,
 )
+from ..fakes.run_outcome import RecordingRunOutcome
 from ..fakes.unit_of_work import FakeUnitOfWork
 from ..fakes.vcs_gateway import RecordingVcsGateway
 
@@ -71,6 +75,7 @@ LLM_LIMITS = LlmLimits(window_tokens=65_536, max_output_tokens=4_096)
 TEXTS = PromptTexts(review_system="ревью", verifier_system="верификация")
 BASE = "b" * 40
 RULES = ".review/rules.md"
+_OWNER_RULES = "## Api\n\n- pattern: **\n\n" + "".join(f"{n}. {'проверка ' * 20}\n" for n in range(1, 10))
 
 _SQL = pytest.param("sql", marks=[pytest.mark.integration, requires_db])
 
@@ -351,6 +356,17 @@ def test_a_finding_on_a_thread_closed_by_a_human(pr: _Pr, severity: str, reason:
     assert [e.recheck_reason for e in pr.journal() if e.review_run_id == job.review_run_id] == [reason]
 
 
+def test_a_finding_on_an_open_thread_still_marks_the_hunk(pr: _Pr) -> None:
+    finding = finding_json("a.py", 2, "дыра", severity="high")
+    first = pr.review(_one("a.py"), finding)
+    pr.vcs.thread_states[f"{first.id}-a.py-2"] = ReviewThreadState(resolved=False, line=2)
+
+    job = pr.queue()
+    pr.work(job, _one("a.py"), _answers(finding), prompt_texts=PromptTexts("новое", "верификация"))
+
+    assert [e.recheck_reason for e in pr.journal() if e.review_run_id == job.review_run_id] == [RecheckReason.FINDING]
+
+
 def test_unread_rules_keep_the_shown_hunks_for_recheck(pr: _Pr) -> None:
     class BrokenRules(_Vcs):
         def fetch_file(self, repo_full_name: str, path: str, sha: str, installation_id: int, *, max_bytes: int) -> str | None:
@@ -500,6 +516,8 @@ def test_a_superseded_run_with_an_empty_scope_is_cancelled(pr: _Pr) -> None:
 
     assert run.status is ReviewRunStatus.CANCELLED
     assert pr.journal() == before
+    # «Идёт ревью» на head отменённого прогона сменяется итогом.
+    assert pr.vcs.checks[-1].conclusion == "failure"
     with pr.uow:
         statuses = [s.status.value for s in pr.uow.review_run_steps.list_for_run(run.id)]
     assert "running" not in statuses
@@ -513,6 +531,106 @@ def test_a_lagging_head_after_a_force_push_does_not_cancel_an_empty_scope(pr: _P
     pr.vcs = _PushDuringDiff(job, CommitComparison.DIVERGED)
 
     assert pr.work(job, TWO_FILES, ScriptedLlmGateway([])).status is ReviewRunStatus.COMPLETED
+
+
+# --- путь без модели и порядок записи -----------------------------------------------------------
+
+
+def test_a_scope_that_did_not_fit_is_not_an_empty_scope(pr: _Pr) -> None:
+    """Ничего не вошло в пакет - не то же, что проверять нечего: прогон идёт к модели."""
+    model = _answers()
+
+    run = pr.work(pr.queue(), _big("a.py"), model, context_limits=replace(LIMITS, max_tokens=300))
+
+    assert pr.shown(run) == []
+    assert len(model.requests) == 1 and run.model is not None
+    assert len(pr.vcs.publications) == 1
+
+
+def test_an_empty_scope_adopts_the_review_of_a_failed_run(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+    orphan = pr.queue()
+    with pr.uow:
+        stored = pr.uow.review_runs.get(orphan.review_run_id)
+        assert stored is not None
+        pr.uow.review_runs.update(
+            replace(stored, status=ReviewRunStatus.FAILED, failed_stage=ReviewRunStatus.PUBLISHING, last_progress_at=pr.now())
+        )
+        pr.uow.commit()
+
+    pr.work(pr.queue(), TWO_FILES, ScriptedLlmGateway([]))
+
+    assert pr.vcs.found_review_requests[-1:] == [orphan.review_run_id]
+
+
+def test_an_empty_scope_counts_its_outcome_and_closes_left_over_steps(pr: _Pr) -> None:
+    """Шаг `running` остался от умершей попытки того же прогона."""
+    pr.review(TWO_FILES)
+    job, outcome = pr.queue(), RecordingRunOutcome()
+    with pr.uow:
+        pr.uow.review_run_steps.add(
+            ReviewRunStep(new_id(), job.review_run_id, ReviewRunStage.ANALYSING, ReviewRunStepStatus.RUNNING, pr.now())
+        )
+        pr.uow.commit()
+
+    run = pr.work(job, TWO_FILES, ScriptedLlmGateway([]), run_outcome=outcome)
+
+    assert outcome.statuses == ["completed"]
+    with pr.uow:
+        assert "running" not in [s.status.value for s in pr.uow.review_run_steps.list_for_run(run.id)]
+
+
+def test_the_publishing_step_fails_with_the_journal_write(pr: _Pr, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Шаг закрывается после записи журнала: иначе у `failed` прогона все этапы успешны."""
+
+    def broken(*_: Any) -> None:
+        raise RuntimeError("база не приняла журнал")
+
+    with pr.uow:
+        repository_type = type(pr.uow.reviewed_hunks)
+    monkeypatch.setattr(repository_type, "upsert_many", broken)
+    job = pr.queue()
+
+    with pytest.raises(RuntimeError):
+        pr.work(job, TWO_FILES, _answers())
+
+    with pr.uow:
+        steps = {s.stage: s.status.value for s in pr.uow.review_run_steps.list_for_run(job.review_run_id)}
+    assert steps[ReviewRunStage.PUBLISHING] == "failed"
+
+
+def test_a_reverted_file_keeps_the_entries_of_what_is_left(pr: _Pr) -> None:
+    """Сначала удаление записей файла, потом запись показанного: наоборот файл остался бы без записей."""
+    pr.review(_file("a.py", AUTHORIZE, ROUTE))
+
+    pr.review(_file("a.py", ROUTE))
+
+    assert pr.reasons() == [("a.py", None)]
+
+
+# --- что входит в конфигурацию и причины перепроверки --------------------------------------------
+
+
+def test_new_rules_review_everything_again(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+    pr.vcs.files[(RULES, BASE)] = _OWNER_RULES
+
+    assert pr.paths(pr.review(TWO_FILES)) == ["a.py", "b.py"]
+
+
+def test_a_new_context_schema_reviews_everything_again(pr: _Pr, monkeypatch: pytest.MonkeyPatch) -> None:
+    pr.review(TWO_FILES)
+    monkeypatch.setattr(review_pipeline, "SCHEMA", "context-next")
+
+    assert pr.paths(pr.review(TWO_FILES)) == ["a.py", "b.py"]
+
+
+def test_a_rule_that_did_not_fit_keeps_its_files_for_recheck(pr: _Pr) -> None:
+    pr.vcs.files[(RULES, BASE)] = _OWNER_RULES
+
+    pr.review(TWO_FILES, context_limits=replace(LIMITS, rules_max_tokens=10))
+
+    assert pr.reasons() == [("a.py", RecheckReason.RULES_BUDGET), ("b.py", RecheckReason.RULES_BUDGET)]
 
 
 # --- длинные пути ----------------------------------------------------------------------------
