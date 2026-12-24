@@ -326,6 +326,49 @@ def test_the_worker_hands_the_incremental_review_flag_to_the_handler(
     assert handed["incremental_review_enabled"] is enabled
 
 
+def test_the_worker_hands_the_model_chain_to_the_handler(
+    worker_exit: _Exit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Настроенная цепочка моделей входит в дайджест конфигурации журнала (`incremental-review`)."""
+    handed: dict[str, Any] = {}
+    build_handler = factory.build_review_handler
+
+    def recording_handler(*args: Any, **kwargs: Any) -> Any:
+        handed.update(kwargs)
+        return build_handler(*args, **kwargs)
+
+    monkeypatch.setattr(factory, "build_review_handler", recording_handler)
+
+    worker_exit.start()
+
+    assert handed["model_chain"] == ("stub",)
+
+
+@pytest.mark.parametrize(
+    ("backend", "fallback", "chain"),
+    [
+        ("ollama", False, ("ollama:local",)),
+        ("ollama", True, ("ollama:local", "eurorouter:hosted")),
+        ("eurorouter", False, ("eurorouter:hosted",)),
+    ],
+)
+def test_the_model_chain_is_the_configured_one(backend: str, fallback: bool, chain: tuple[str, ...]) -> None:
+    settings = Settings(
+        _env_file=None,
+        database_url="postgresql+psycopg://t:t@localhost/t",
+        rabbitmq_url="amqp://guest:guest@localhost//",
+        github_webhook_secret="s",
+        llm_backend=backend,
+        ollama_model="local",
+        llm_hosted_fallback=fallback,
+        eurorouter_base_url="https://api.example.test/v1",
+        eurorouter_model="hosted",
+        eurorouter_api_keys="key",
+    )
+
+    assert factory.model_chain(settings) == chain
+
+
 def test_the_worker_hands_its_publisher_to_the_maintenance_pass(worker_exit: _Exit) -> None:
     """Без очереди выметенный прогон не перезапускается (#224)."""
     worker_exit.start()

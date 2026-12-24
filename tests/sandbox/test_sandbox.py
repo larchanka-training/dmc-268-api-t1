@@ -21,6 +21,7 @@ import pytest
 from pydantic import BaseModel
 
 from app.application.ports.llm_gateway import LlmRequest, LlmResponse
+from app.domain.entities import ReviewJob, ReviewRun
 from app.domain.enums import ReviewRunStatus
 from app.infrastructure.prompts import DEFAULT_PROMPTS_DIR
 from app.infrastructure.queue.rabbitmq import to_wire_message
@@ -471,4 +472,71 @@ def test_three_pushes_during_analysis_publish_only_the_last_head() -> None:
     # На прежних коммитах «Идёт ревью» не осталось: у A и B - итог отмены.
     last = {check.head_sha: check.status for check in github.check_runs}
     assert last == {job_a.head_sha: "completed", head_b: "completed", head_c: "completed"}
+    assert github.unexpected == []
+
+
+def test_a_push_of_a_lock_file_only_completes_without_the_model() -> None:
+    """Новый коммит меняет только lock-файл: модель не зовётся, ревью нет, а check run на новом
+    head считает открытые треды."""
+    private_key = app_private_key()
+    settings = build_settings(SandboxConfig(llm="script"), private_key, external_llm=True)
+    github = FakeGitHub(REPO_FULL_NAME, INSTALLATION_ID, private_key)
+    client = github.client()
+    vcs = GitHubVcsGateway(GitHubAppAuth(APP_ID, private_key, client), client, sleep=lambda _: None)
+    uow = FakeUnitOfWork()
+    _seed_repository(uow, datetime.now(UTC))
+    pr = from_case(load_case(SQL_CASE))
+    job_a = seed_case(pr, 1, github, uow, "rules")
+    heads = (job_a.head_sha, "b" * 40, "c" * 40)
+    jobs = [job_a] + [
+        replace(job_a, id=UUID(int=0x3100 + i), review_run_id=UUID(int=0x2100 + i), head_sha=head, action="synchronize")
+        for i, head in enumerate(heads[1:])
+    ]
+    finding = finding_json("app/repositories/users.py", 7, "SQL из строки запроса", severity="critical")
+    llm = ScriptedLlmGateway([review_response(finding), verification_response(("F1", "keep")), review_response()])
+    handler = build_review_handler(
+        _Deps(uow, llm, vcs),
+        context_limits(settings),
+        llm_limits(settings),
+        load_checked_prompt_texts(settings, DEFAULT_PROMPTS_DIR),
+        incremental_review_enabled=True,
+        model_chain=("stub",),
+    )
+
+    def work(job: ReviewJob) -> ReviewRun:
+        body = json.dumps(to_wire_message(job)).encode()
+        channel = FakeChannel([(_Delivery(delivery_tag=1), SimpleNamespace(headers={}), body)])
+        Worker(connection=FakeConnection(), channel=channel).run(handler, limit=1)  # type: ignore[arg-type]
+        assert (channel.acked, channel.nacked) == ([1], [])
+        run = uow.review_runs.get(job.review_run_id)
+        assert run is not None
+        return run
+
+    def push(job: ReviewJob, parent: str, lock: str) -> None:
+        github.commit(job.head_sha, parent=parent)
+        github.open_pull(
+            1, base_sha=job.base_sha, head_sha=job.head_sha, head_files={**pr.head_files, "uv.lock": lock}
+        )
+        run_a = uow.review_runs.get(job_a.review_run_id)
+        assert run_a is not None
+        uow.review_runs.add(
+            replace(run_a, id=job.review_run_id, head_sha=job.head_sha, status=ReviewRunStatus.QUEUED)
+        )
+
+    github.commit(job_a.head_sha, parent=job_a.base_sha)
+    work(job_a)
+    # Первый push перепроверяет hunk с находкой; модель её больше не повторяет, признак снят.
+    push(jobs[1], heads[0], "version = 1\n")
+    work(jobs[1])
+    assert len(llm.requests) == 3
+
+    push(jobs[2], heads[1], "version = 2\n")
+    run = work(jobs[2])
+
+    assert (run.status, run.tokens_used) == (ReviewRunStatus.COMPLETED, 0)
+    assert len(llm.requests) == 3
+    assert [review.commit_id for review in github.reviews_of(1)] == list(heads[:2])
+    # Тред первого прогона открыт: gate нового head его считает.
+    last = github.check_runs[-1]
+    assert (last.head_sha, last.conclusion) == (heads[2], "failure")
     assert github.unexpected == []

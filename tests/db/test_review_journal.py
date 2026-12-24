@@ -1,0 +1,597 @@
+"""Прогоны и журнал проверенных hunk'ов (change `incremental-review`): конвейер целиком.
+
+Каждый сценарий идёт дважды - на PostgreSQL и на `FakeUnitOfWork`: настоящий `run_review`,
+фейковые VCS и модель.
+"""
+
+import datetime as dt
+import threading
+from collections.abc import Sequence
+from dataclasses import replace
+from itertools import count
+from typing import Any
+from uuid import UUID
+
+import pytest
+from pydantic import BaseModel
+
+from app.application.context_assembly import ContextLimits
+from app.application.llm_review import LlmLimits
+from app.application.merge_gate_publish import build_merge_gate_check
+from app.application.ports.llm_gateway import LlmRequest, LlmResponse
+from app.application.ports.unit_of_work import UnitOfWork
+from app.application.ports.vcs_review import PullRequestReviewPublication, ReviewThreadState
+from app.application.review_journal import RunJournal, complete_run
+from app.application.review_pipeline import run_review
+from app.domain.entities import (
+    MergeRequest,
+    Repository,
+    ReviewedHunk,
+    ReviewJob,
+    ReviewRun,
+)
+from app.domain.enums import (
+    CommitComparison,
+    FindingSeverity,
+    MergeRequestState,
+    Provider,
+    RecheckReason,
+    ReviewRunStage,
+    ReviewRunStatus,
+    TriggerSource,
+)
+from app.domain.ids import new_id
+from app.domain.llm_errors import LlmTimeoutError
+from app.domain.llm_usage import NO_USAGE
+from app.domain.prompt import PromptTexts
+from app.domain.review_scope import JournalChanges, Scope
+from app.domain.vcs_errors import VcsError
+from app.infrastructure.db.unit_of_work import SqlAlchemyUnitOfWork
+
+from ..conftest import requires_db
+from ..fakes.context import FakeCache, FakeExtractor
+from ..fakes.llm_gateway import (
+    Scripted,
+    ScriptedLlmGateway,
+    finding_json,
+    review_response,
+    verification_response,
+)
+from ..fakes.unit_of_work import FakeUnitOfWork
+from ..fakes.vcs_gateway import RecordingVcsGateway
+
+NOW = dt.datetime(2026, 12, 24, 12, 0, tzinfo=dt.UTC)
+LIMITS = ContextLimits(32_000, 4_000, 32_768, 60, 20, 262_144, 1_000, diff_max_bytes=5_242_880, diff_file_max_bytes=262_144)
+LLM_LIMITS = LlmLimits(window_tokens=65_536, max_output_tokens=4_096)
+TEXTS = PromptTexts(review_system="ревью", verifier_system="верификация")
+BASE = "b" * 40
+RULES = ".review/rules.md"
+
+_SQL = pytest.param("sql", marks=[pytest.mark.integration, requires_db])
+
+AUTHORIZE = "@@ -1,2 +1,3 @@\n def delete(u):\n+    authorize(u)\n     drop(u)"
+ROUTE = "@@ -20,2 +21,3 @@\n app = App()\n+app.route('/x', delete)\n run()"
+
+
+def _file(path: str, *hunks: str) -> str:
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n" + "".join(f"{h}\n" for h in hunks)
+
+
+def _one(path: str, marker: str = "y") -> str:
+    return _file(path, f"@@ -1,2 +1,3 @@\n x = 1\n+{marker} = 2\n z = 3")
+
+
+TWO_FILES = _one("a.py") + _one("b.py")
+
+
+class _Vcs(RecordingVcsGateway):
+    """Id комментариев уникальны по прогону, как у хостинга."""
+
+    def publish_pull_request_review(self, *args: Any, review_run_id: UUID) -> PullRequestReviewPublication:
+        published = super().publish_pull_request_review(*args, review_run_id=review_run_id)
+        return PullRequestReviewPublication(
+            summary_provider_comment_id=f"summary-{review_run_id}",
+            inline_comments=tuple(
+                replace(c, provider_comment_id=f"{review_run_id}-{c.file_path}-{c.line}")
+                for c in published.inline_comments
+                if c is not None
+            ),
+        )
+
+
+class _Model(ScriptedLlmGateway):
+    """Пока модель думает над первым запросом, происходит `meanwhile`."""
+
+    meanwhile: Any = None
+
+    def complete[T: BaseModel](self, request: LlmRequest[T]) -> LlmResponse[T]:
+        if self.meanwhile is not None:
+            meanwhile, self.meanwhile = self.meanwhile, None
+            meanwhile()
+        return super().complete(request)
+
+
+def _answers(*findings: dict[str, object], verdicts: Sequence[str] | None = None) -> _Model:
+    script: list[Scripted | LlmResponse[Any] | Exception] = [review_response(*findings)]
+    verdicts = ["keep"] * len(findings) if verdicts is None else verdicts
+    if verdicts:
+        script.append(verification_response(*((f"F{n}", v) for n, v in enumerate(verdicts, start=1))))
+    return _Model(script)
+
+
+class _Pr:
+    """Один PR: каждый прогон - новый head."""
+
+    def __init__(self, uow: UnitOfWork) -> None:
+        self.uow = uow
+        self.ticks = count()
+        self.heads = count(1)
+        self.repository = Repository(
+            id=new_id(), provider=Provider.GITHUB, provider_id="1", full_name="acme/api", default_branch="main",
+            auto_review_enabled=True, created_at=NOW, updated_at=NOW, connected_at=NOW,
+        )
+        self.merge_request = MergeRequest(
+            new_id(), self.repository.id, 7, "t", "", "a", "feat", "main", "0" * 40,
+            MergeRequestState.OPEN, NOW, NOW,
+        )
+        with uow:
+            uow.repositories.add(self.repository)
+            uow.merge_requests.add(self.merge_request)
+            uow.commit()
+        self.vcs = _Vcs()
+
+    def now(self) -> dt.datetime:
+        return NOW + dt.timedelta(seconds=next(self.ticks))
+
+    def queue(self, *, trigger: TriggerSource = TriggerSource.WEBHOOK) -> ReviewJob:
+        head = f"{next(self.heads):040d}"
+        created = self.now()
+        run = ReviewRun(
+            id=new_id(), merge_request_id=self.merge_request.id, head_sha=head, status=ReviewRunStatus.QUEUED,
+            trigger=trigger, last_progress_at=created, created_at=created, updated_at=created, base_sha=BASE,
+        )
+        with self.uow:
+            self.uow.review_runs.add(run)
+            self.uow.commit()
+        return ReviewJob(
+            id=new_id(), review_run_id=run.id, event_type="pull_request", action="synchronize", installation_id=1,
+            repository_provider_id="1", repository_full_name="acme/api", pull_request_number=7,
+            head_sha=head, base_sha=BASE,
+        )
+
+    def work(self, job: ReviewJob, diff: str, model: ScriptedLlmGateway, **overrides: Any) -> ReviewRun:
+        self.vcs.diff, self.vcs.pr_head = diff, job.head_sha
+        kwargs: dict[str, Any] = {
+            "uow": self.uow, "llm_gateway": model, "vcs_gateway": self.vcs, "definition_extractor": FakeExtractor(),
+            "cache_store": FakeCache(), "context_limits": LIMITS, "llm_limits": LLM_LIMITS, "prompt_texts": TEXTS,
+            "now": self.now, "monotonic": lambda: float(next(self.ticks)), "new_id": new_id,
+            "incremental_review_enabled": True, "model_chain": ("stub",),
+        }
+        run_review(job, **(kwargs | overrides))
+        return self.run(job)
+
+    def review(self, diff: str, *findings: dict[str, object], **overrides: Any) -> ReviewRun:
+        return self.work(self.queue(), diff, _answers(*findings), **overrides)
+
+    def run(self, job: ReviewJob) -> ReviewRun:
+        with self.uow:
+            run = self.uow.review_runs.get(job.review_run_id)
+        assert run is not None
+        return run
+
+    def shown(self, run: ReviewRun) -> list[tuple[str, str]]:
+        """Пути и тексты hunk'ов, ушедших модели этим прогоном."""
+        with self.uow:
+            [payload] = self.uow.context_payloads.list_for_run(run.id)
+        assert payload.body is not None
+        return [(item["path"], item["hunk"]) for item in payload.body["diff"]]
+
+    def paths(self, run: ReviewRun) -> list[str]:
+        return [path for path, _ in self.shown(run)]
+
+    def journal(self) -> list[ReviewedHunk]:
+        with self.uow:
+            # Дайджест конфигурации сценарий не знает - берёт все, что записали прогоны.
+            digests = dict.fromkeys(e.config_digest for e in self._all())
+            return [e for d in digests for e in self.uow.reviewed_hunks.list_for_config(self.merge_request.id, d)]
+
+    def _all(self) -> list[ReviewedHunk]:
+        if isinstance(self.uow, FakeUnitOfWork):
+            return list(self.uow.reviewed_hunks.snapshot().values())
+        from sqlalchemy import select
+
+        from app.infrastructure.db import mappers
+        from app.infrastructure.db.models import ReviewedHunkRow
+
+        session = self.uow.reviewed_hunks._session  # type: ignore[attr-defined]
+        return [mappers.reviewed_hunk_to_domain(row) for row in session.scalars(select(ReviewedHunkRow))]
+
+    def reasons(self) -> list[tuple[str, RecheckReason | None]]:
+        return sorted(((e.path, e.recheck_reason) for e in self.journal()), key=str)
+
+
+@pytest.fixture(params=["fake", _SQL])
+def pr(request: pytest.FixtureRequest) -> _Pr:
+    if request.param == "fake":
+        return _Pr(FakeUnitOfWork())
+    return _Pr(SqlAlchemyUnitOfWork(request.getfixturevalue("clean_db")))
+
+
+def test_a_completed_run_records_the_shown_hunks(pr: _Pr) -> None:
+    run = pr.review(TWO_FILES)
+
+    assert run.status is ReviewRunStatus.COMPLETED
+    assert pr.reasons() == [("a.py", None), ("b.py", None)]
+    assert {e.review_run_id for e in pr.journal()} == {run.id}
+
+
+def test_the_next_push_sends_only_the_changed_file(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+
+    run = pr.review(_one("a.py") + _one("b.py", "changed"))
+
+    assert pr.paths(run) == ["b.py"]
+    assert "Проверены раньше" in pr.vcs.publications[-1][0]
+
+
+def test_without_the_flag_the_journal_is_not_touched(pr: _Pr) -> None:
+    pr.review(TWO_FILES, incremental_review_enabled=False)
+    run = pr.review(TWO_FILES, incremental_review_enabled=False)
+
+    assert pr.journal() == []
+    assert pr.paths(run) == ["a.py", "b.py"]
+
+
+@pytest.mark.parametrize("change", [{"model_chain": ("other",)}, {"prompt_texts": PromptTexts("новое", "верификация")}])
+def test_a_new_configuration_reviews_everything_again(pr: _Pr, change: dict[str, Any]) -> None:
+    pr.review(TWO_FILES)
+
+    run = pr.review(TWO_FILES, **change)
+
+    assert pr.paths(run) == ["a.py", "b.py"]
+
+
+def test_a_failed_run_leaves_the_journal_as_it_was(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+    before = pr.journal()
+    job = pr.queue()
+
+    with pytest.raises(LlmTimeoutError):
+        pr.work(job, _one("c.py"), ScriptedLlmGateway([LlmTimeoutError("молчит")]))
+
+    assert pr.run(job).status is ReviewRunStatus.FAILED
+    assert pr.journal() == before
+
+
+def test_a_cancelled_run_leaves_the_journal_as_it_was(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+    before = pr.journal()
+    job, model = pr.queue(), _answers()
+
+    def cancel() -> None:
+        with pr.uow:
+            run = pr.uow.review_runs.get(job.review_run_id)
+            assert run is not None
+            pr.uow.review_runs.update(replace(run, status=ReviewRunStatus.CANCELLED))
+            pr.uow.commit()
+
+    model.meanwhile = cancel
+
+    assert pr.work(job, _one("c.py"), model).status is ReviewRunStatus.CANCELLED
+    assert pr.journal() == before
+
+
+def test_a_failed_journal_write_fails_the_run_and_writes_nothing(pr: _Pr, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ревью уже опубликовано: прогон `failed` на `publishing`, журнал прежний - следующий
+    прогон проверит эти hunk'и снова."""
+    pr.review(TWO_FILES)
+    before = pr.journal()
+
+    def broken(*_: Any) -> None:
+        raise RuntimeError("база не приняла журнал")
+
+    with pr.uow:
+        repository_type = type(pr.uow.reviewed_hunks)
+    monkeypatch.setattr(repository_type, "upsert_many", broken)
+    job = pr.queue()
+
+    with pytest.raises(RuntimeError):
+        pr.work(job, _one("c.py"), _answers())
+
+    run = pr.run(job)
+    assert (run.status, run.failed_stage) == (ReviewRunStatus.FAILED, ReviewRunStatus.PUBLISHING)
+    assert len(pr.vcs.publications) == 2
+    assert pr.journal() == before
+
+
+def test_a_rejected_candidate_marks_only_its_file(pr: _Pr) -> None:
+    pr.review(TWO_FILES, finding_json("a.py", 99, "мимо диффа"))
+
+    assert pr.reasons() == [("a.py", RecheckReason.REJECTED), ("b.py", None)]
+
+
+def test_a_candidate_outside_the_diff_marks_nothing(pr: _Pr) -> None:
+    run = pr.work(pr.queue(), TWO_FILES, _answers(finding_json("zzz.py", 2, "чужой файл"), verdicts=[]))
+
+    assert run.rejected_findings == 1
+    assert pr.reasons() == [("a.py", None), ("b.py", None)]
+
+
+def test_a_finding_dropped_by_the_verifier_marks_nothing(pr: _Pr) -> None:
+    pr.work(pr.queue(), TWO_FILES, _answers(finding_json("a.py", 2, "показалось"), verdicts=["drop"]))
+
+    assert pr.reasons() == [("a.py", None), ("b.py", None)]
+
+
+def test_a_finding_keeps_its_hunk_in_scope(pr: _Pr) -> None:
+    pr.review(TWO_FILES, finding_json("a.py", 2, "дыра"))
+
+    run = pr.review(TWO_FILES)
+
+    assert pr.paths(run) == ["a.py"]
+    assert pr.reasons() == [("a.py", None), ("b.py", None)]
+
+
+@pytest.mark.parametrize(
+    ("severity", "reason"), [("high", None), ("critical", RecheckReason.FINDING)]
+)
+def test_a_finding_on_a_thread_closed_by_a_human(pr: _Pr, severity: str, reason: RecheckReason | None) -> None:
+    finding = finding_json("a.py", 2, "дыра", severity=severity)
+    first = pr.review(_one("a.py"), finding)
+    pr.vcs.thread_states[f"{first.id}-a.py-2"] = ReviewThreadState(resolved=True, line=2)
+
+    job = pr.queue()
+    pr.work(job, _one("a.py"), _answers(finding), prompt_texts=PromptTexts("новое", "верификация"))
+
+    assert [e.recheck_reason for e in pr.journal() if e.review_run_id == job.review_run_id] == [reason]
+
+
+def test_unread_rules_keep_the_shown_hunks_for_recheck(pr: _Pr) -> None:
+    class BrokenRules(_Vcs):
+        def fetch_file(self, repo_full_name: str, path: str, sha: str, installation_id: int, *, max_bytes: int) -> str | None:
+            if path == RULES:
+                raise VcsError("нет связи")
+            return super().fetch_file(repo_full_name, path, sha, installation_id, max_bytes=max_bytes)
+
+    pr.vcs = BrokenRules()
+    pr.review(TWO_FILES)
+
+    assert pr.reasons() == [("a.py", RecheckReason.RULES_UNAVAILABLE), ("b.py", RecheckReason.RULES_UNAVAILABLE)]
+
+
+def _big(path: str) -> str:
+    return _file(path, "@@ -1 +1,2 @@\n x = 1\n+" + "y" * 1_500)
+
+
+# Бюджета хватает на один из двух больших hunk'ов.
+ONE_HUNK_LIMITS = replace(LIMITS, max_tokens=700)
+
+
+def test_a_manual_run_of_a_big_pr_keeps_the_records_of_omitted_hunks(pr: _Pr) -> None:
+    diff = _big("a.py") + _big("b.py")
+    pr.review(diff, context_limits=ONE_HUNK_LIMITS)
+    pr.review(diff, context_limits=ONE_HUNK_LIMITS)
+    assert pr.reasons() == [("a.py", None), ("b.py", None)]
+
+    manual = pr.work(
+        pr.queue(trigger=TriggerSource.MANUAL), diff, _answers(), context_limits=ONE_HUNK_LIMITS
+    )
+
+    assert pr.paths(manual) == ["a.py"]
+    assert pr.reasons() == [("a.py", None), ("b.py", None)]
+    assert [e.review_run_id == manual.id for e in sorted(pr.journal(), key=lambda e: e.path)] == [True, False]
+
+
+def test_a_manual_run_on_a_covered_head_calls_the_model(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+
+    run = pr.work(pr.queue(trigger=TriggerSource.MANUAL), TWO_FILES, _answers())
+
+    assert pr.paths(run) == ["a.py", "b.py"]
+    assert {e.review_run_id for e in pr.journal()} == {run.id}
+
+
+def test_an_omitted_hunk_stays_in_scope_after_code_is_removed(pr: _Pr) -> None:
+    """Коммит убрал `authorize`, а hunk роута в пакет не вошёл: чистой записи у него не остаётся."""
+    big_route = ROUTE.replace("'/x'", "'/" + "x" * 1_500 + "'")
+    pr.review(_file("a.py", AUTHORIZE, big_route))
+    assert len(pr.journal()) == 2
+
+    removed = _file("a.py", big_route)
+    pr.review(_big("0.py") + removed, context_limits=ONE_HUNK_LIMITS)
+    assert [e.path for e in pr.journal()] == ["0.py"]
+
+    run = pr.review(_big("0.py") + removed)
+
+    assert pr.paths(run) == ["a.py"]
+
+
+def test_a_reverted_and_restored_hunk_is_reviewed_again(pr: _Pr) -> None:
+    pr.review(_file("a.py", AUTHORIZE))
+    pr.review(_one("b.py"))
+
+    run = pr.review(_file("a.py", AUTHORIZE))
+
+    assert pr.paths(run) == ["a.py"]
+
+
+# --- пустая область -------------------------------------------------------------------------
+
+
+def test_an_empty_scope_completes_without_the_model(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+    published = len(pr.vcs.publications)
+
+    # Баланс пуст и плательщика нет: бесплатному прогону это не мешает.
+    run = pr.work(pr.queue(), TWO_FILES, ScriptedLlmGateway([]), billing_enabled=True)
+
+    assert (run.status, run.tokens_used, run.usage, run.coverage_reason, run.model) == (
+        ReviewRunStatus.COMPLETED, 0, NO_USAGE, None, None,
+    )
+    assert run.duration_seconds is not None and run.estimated_cost_eur is None
+    assert len(pr.vcs.publications) == published
+    with pr.uow:
+        steps = pr.uow.review_run_steps.list_for_run(run.id)
+    assert [(s.stage, s.status.value) for s in steps] == [
+        (ReviewRunStage.FETCHING_DIFF, "completed"),
+        (ReviewRunStage.BUILDING_CONTEXT, "completed"),
+    ]
+    assert pr.vcs.checks[-1] == build_merge_gate_check((), FindingSeverity.CRITICAL)
+
+
+def test_an_empty_scope_gate_counts_open_threads_synced_with_the_host(pr: _Pr) -> None:
+    first = pr.review(TWO_FILES, finding_json("a.py", 2, "дыра", severity="critical"))
+    pr.review(TWO_FILES)
+    root = f"{first.id}-a.py-2"
+    diff = _one("b.py")
+
+    pr.vcs.thread_states[root] = ReviewThreadState(resolved=False, line=None)
+    pr.work(pr.queue(), diff, ScriptedLlmGateway([]))
+    assert pr.vcs.checks[-1].conclusion == "failure"
+
+    pr.vcs.thread_states[root] = ReviewThreadState(resolved=True, line=None)
+    pr.work(pr.queue(), diff, ScriptedLlmGateway([]))
+    assert pr.vcs.checks[-1].conclusion == "success"
+
+
+def test_a_diff_of_a_lock_file_only_drops_the_journal(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+
+    run = pr.work(pr.queue(), _one("uv.lock"), ScriptedLlmGateway([]))
+
+    assert run.status is ReviewRunStatus.COMPLETED
+    assert pr.journal() == []
+
+
+def test_a_failed_gate_of_an_empty_scope_does_not_fail_the_run(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+    pr.vcs.check_error = VcsError("check run не принят")
+
+    run = pr.work(pr.queue(), TWO_FILES, ScriptedLlmGateway([]))
+
+    assert run.status is ReviewRunStatus.COMPLETED
+
+
+def test_a_superseded_run_with_an_empty_scope_is_cancelled(pr: _Pr) -> None:
+    pr.review(TWO_FILES)
+    before = pr.journal()
+    job = pr.queue()
+
+    class PushDuringDiff(_Vcs):
+        def fetch_diff(self, *args: Any, **kwargs: Any) -> str:
+            self.pr_head = "f" * 40
+            self.comparisons = {("f" * 40, job.head_sha): CommitComparison.DIVERGED}
+            return super().fetch_diff(*args, **kwargs)
+
+    pr.vcs = PushDuringDiff()
+
+    run = pr.work(job, _one("uv.lock"), ScriptedLlmGateway([]))
+
+    assert run.status is ReviewRunStatus.CANCELLED
+    assert pr.journal() == before
+    with pr.uow:
+        statuses = [s.status.value for s in pr.uow.review_run_steps.list_for_run(run.id)]
+    assert "running" not in statuses
+
+
+# --- сводка ----------------------------------------------------------------------------------
+
+
+def test_the_summary_names_open_blocking_threads(pr: _Pr) -> None:
+    pr.review(TWO_FILES, finding_json("a.py", 2, "дыра", severity="critical"))
+    pr.vcs.thread_states = {root: ReviewThreadState(resolved=False, line=None) for root in _roots(pr)}
+
+    pr.review(_one("a.py") + _one("b.py", "changed"))
+
+    body = pr.vcs.publications[-1][0]
+    assert "остаются незакрытые треды уровня critical и выше: 1" in body
+    assert "Критичных проблем" not in body
+
+
+@pytest.mark.parametrize("open_thread", [True, False])
+def test_the_default_summary_does_not_deny_open_threads(pr: _Pr, open_thread: bool) -> None:
+    pr.review(TWO_FILES, finding_json("a.py", 2, "дыра", severity="critical"))
+    pr.vcs.thread_states = {root: ReviewThreadState(resolved=not open_thread, line=None) for root in _roots(pr)}
+
+    # Единственный кандидат отброшен верификатором: сводку модели заменяет стандартная.
+    model = _answers(finding_json("b.py", 2, "показалось"), verdicts=["drop"])
+    pr.work(pr.queue(), _one("a.py") + _one("b.py", "changed"), model)
+
+    body = pr.vcs.publications[-1][0]
+    assert ("В новых изменениях замечаний нет." in body) is open_thread
+    assert ("Критичных проблем в диффе не обнаружено." in body) is not open_thread
+
+
+def _roots(pr: _Pr) -> list[str]:
+    with pr.uow:
+        return [t.root_provider_comment_id for t in pr.uow.published_comments.list_threads_for_merge_request(pr.merge_request.id)]
+
+
+# --- два прогона одного PR -------------------------------------------------------------------
+
+
+def test_a_run_completing_later_keeps_what_the_earlier_one_recorded(pr: _Pr) -> None:
+    """Второй прогон начался и завершился, пока первый ждал модель: его причина переживает
+    позднюю запись первого."""
+    pr.review(TWO_FILES)
+    first, model = pr.queue(), _answers()
+    diff = _one("a.py") + _one("b.py", "changed")
+
+    def second() -> None:
+        pr.work(pr.queue(trigger=TriggerSource.MANUAL), diff, _answers(finding_json("a.py", 2, "дыра")))
+        pr.vcs.pr_head = first.head_sha
+
+    model.meanwhile = second
+
+    assert pr.work(first, diff, model).status is ReviewRunStatus.COMPLETED
+
+    assert ("a.py", RecheckReason.FINDING) in pr.reasons()
+
+
+@pytest.mark.integration
+@requires_db
+def test_two_completions_of_one_merge_request_write_the_journal_in_turn(clean_db: Any) -> None:
+    pr = _Pr(SqlAlchemyUnitOfWork(clean_db))
+    runs = [pr.run(pr.queue()) for _ in range(2)]
+    for run in runs:
+        with pr.uow:
+            pr.uow.review_runs.update(replace(run, status=ReviewRunStatus.BUILDING_CONTEXT))
+            pr.uow.commit()
+    holding, release, finished = threading.Event(), threading.Event(), threading.Event()
+    seen: list[Scope] = []
+
+    def entry(run: ReviewRun, path: str) -> ReviewedHunk:
+        return ReviewedHunk(new_id(), pr.merge_request.id, path, "h", "c", run.id, None, (0,), NOW, NOW)
+
+    def complete(run: ReviewRun, path: str, *, hold: bool) -> None:
+        def changes(scope: Scope) -> JournalChanges:
+            seen.append(scope)
+            if hold:
+                holding.set()
+                assert release.wait(10)
+            return JournalChanges(frozenset(), frozenset({"a.py", "b.py"}), (entry(run, path),))
+
+        journal = RunJournal(
+            scope=Scope((), frozenset(), (), frozenset(), frozenset(), {("a.py", "h"): (0,)}, {}),
+            config_digest="c",
+            changes=changes,
+        )
+        current = replace(run, status=ReviewRunStatus.BUILDING_CONTEXT)
+        complete_run(SqlAlchemyUnitOfWork(clean_db), current, NOW, journal)
+        if not hold:
+            finished.set()
+
+    first = threading.Thread(target=complete, args=(runs[0], "a.py"), kwargs={"hold": True})
+    second = threading.Thread(target=complete, args=(runs[1], "b.py"), kwargs={"hold": False})
+    first.start()
+    assert holding.wait(10)
+    second.start()
+    assert not finished.wait(0.5), "второй прогон не ждёт блокировку запроса на изменение"
+    release.set()
+    first.join(10)
+    second.join(10)
+
+    assert finished.is_set()
+    # Второй считал изменения уже по записи первого.
+    assert ("a.py", "h") in seen[1].entries
+    assert sorted(e.path for e in pr.journal()) == ["a.py", "b.py"]
